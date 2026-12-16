@@ -1,17 +1,137 @@
+# Auto-scale Julia threads to available CPU cores if launched single-threaded
+if Threads.nthreads() == 1 && Sys.CPU_THREADS > 1 && get(ENV, "XPALM_AUTO_THREADED", "0") != "1"
+    ENV["XPALM_AUTO_THREADED"] = "1"
+    proj = Base.active_project()
+    cmd_args = String[Base.julia_cmd()[1], "--threads=auto"]
+    proj !== nothing && push!(cmd_args, "--project=$(dirname(proj))")
+    push!(cmd_args, @__FILE__)
+    append!(cmd_args, ARGS)
+    println("Auto-scaling Julia threads (CPU_THREADS=$(Sys.CPU_THREADS)) -> relaunching with --threads=auto...")
+    flush(stdout)
+    proc = run(Cmd(cmd_args))
+    exit(proc.exitcode)
+end
+
 using Oxygen, HTTP, JSON3, YAML, CSV, DataFrames, Dates, PlantMeteo, XPalm, Statistics, Random
 
+const SERVER_START_TIME = time()
 const DEFAULT_PARAM_PATH = joinpath(dirname(dirname(pathof(XPalm))), "examples/xpalm_parameters.yml")
 const DEFAULT_METEO_PATH = joinpath(dirname(dirname(pathof(XPalm))), "0-data/meteo.csv")
+const DEFAULT_TEMPLATE_PARAMS = YAML.load_file(DEFAULT_PARAM_PATH; dicttype=Dict{String,Any})
 const DATA_DIR = joinpath(@__DIR__, "data")
+const PUBLIC_DIR = joinpath(@__DIR__, "public")
 const DB_PATH = joinpath(DATA_DIR, "workstation_db.json")
 const DB_LOCK = ReentrantLock()
+const CONSOLE_LOCK = ReentrantLock()
+const FILE_CATEGORIES = ("blocks", "parameters", "weather", "observations", "snapshots", "scripts")
 
 mkpath(DATA_DIR)
+for cat in FILE_CATEGORIES
+    mkpath(joinpath(DATA_DIR, cat))
+end
 
 gen_id() = string(rand(UInt128), base=16)
 sanitize_val(v) = (ismissing(v) || (v isa AbstractFloat && !isfinite(v))) ? nothing : v
 to_float(x) = (x === nothing || ismissing(x) || x == "") ? NaN : Float64(x isa Number ? x : parse(Float64, string(x)))
 
+# =========================================================================
+# STRUCTURED ERROR CLASSIFIER
+# =========================================================================
+struct StructuredError <: Exception
+    code::String
+    title::String
+    message::String
+    hint::String
+    location::Dict{String,Any}
+    auto_fix::Union{Nothing,Dict{String,Any}}
+end
+
+function classify_error(err; default_tab::String="parameters")
+    if err isa StructuredError
+        return Dict{String,Any}(
+            "status" => "error",
+            "code" => err.code,
+            "title" => err.title,
+            "message" => err.message,
+            "hint" => err.hint,
+            "location" => err.location,
+            "auto_fix" => err.auto_fix
+        )
+    end
+
+    msg = sprint(showerror, err)
+    loc = Dict{String,Any}("tab" => default_tab)
+    auto_fix = nothing
+    code = "RUNTIME_ERROR"
+    title = "Simulation Engine Error"
+    hint = "Inspect the active parameters, weather series, or simulation dates."
+
+    if err isa ArgumentError
+        code = "ARGUMENT_ERROR"
+        title = "Invalid Argument"
+        if occursin("Date", msg) || occursin("date", msg)
+            loc["tab"] = "weather"
+            loc["field"] = "date"
+            hint = "Ensure all weather dates are formatted as YYYY-MM-DD."
+            auto_fix = Dict{String,Any}("type" => "sync_dates", "label" => "Sync Sim Dates to Weather")
+        end
+    elseif err isa KeyError
+        code = "KEY_ERROR"
+        title = "Missing Parameter or Column Key"
+        hint = "Verify that the parameter path or weather column exists in the active configuration."
+    elseif err isa BoundsError
+        code = "BOUNDS_ERROR"
+        title = "Index Out of Bounds"
+        loc["tab"] = "weather"
+        hint = "Check weather array lengths or simulation date boundaries."
+    elseif err isa DomainError
+        code = "DOMAIN_ERROR"
+        title = "Physical Domain Error"
+        hint = "A parameter or weather value is outside valid physical bounds (e.g. negative radiation or RH > 1)."
+        auto_fix = Dict{String,Any}("type" => "clamp_param", "label" => "Clamp Out-of-Bounds Values")
+    elseif err isa MethodError
+        code = "METHOD_ERROR"
+        title = "Type Mismatch in XPalm Engine"
+        hint = "Ensure numeric parameters are valid numbers and required fields are populated."
+    elseif occursin("No weather records match", msg)
+        code = "WEATHER_DATE_MISMATCH"
+        title = "Weather & Simulation Date Mismatch"
+        loc["tab"] = "weather"
+        loc["field"] = "date"
+        hint = "Your simulation start/end dates fall outside the loaded weather records."
+        auto_fix = Dict{String,Any}("type" => "sync_dates", "label" => "Fit Sim Dates to Weather")
+    elseif occursin("RH", msg) || occursin("Relative Humidity", msg)
+        code = "RH_OUT_OF_RANGE"
+        title = "Relative Humidity Out of Range"
+        loc["tab"] = "weather"
+        loc["field"] = "Rh"
+        hint = "XPalm requires fractional RH (0.0 to 1.0) rather than percentage (0 to 100)."
+        auto_fix = Dict{String,Any}("type" => "normalize_rh", "label" => "Normalize RH (÷ 100)")
+    end
+
+    return Dict{String,Any}(
+        "status" => "error",
+        "code" => code,
+        "title" => title,
+        "message" => msg,
+        "hint" => hint,
+        "location" => loc,
+        "auto_fix" => auto_fix
+    )
+end
+
+function error_response(err; status::Int=400, default_tab::String="parameters")
+    body = classify_error(err; default_tab=default_tab)
+    bt = catch_backtrace()
+    frames = [string(f) for f in stacktrace(bt)[1:min(6, end)]]
+    body["trace"] = frames
+    @warn "API error" code=body["code"] msg=body["message"] trace=frames
+    return HTTP.Response(status, ["Content-Type" => "application/json"], JSON3.write(body))
+end
+
+# =========================================================================
+# REQUEST & PARAMETER HELPERS
+# =========================================================================
 function read_body(req::HTTP.Request)
     b = req.body
     b isa AbstractString && return String(b)
@@ -72,15 +192,29 @@ function extract_yaml_comments(filepath::AbstractString)
     return docs
 end
 
-function find_param_val(d::AbstractDict, target_key::String, default_val)
+function find_param_val(d::AbstractDict, target_key::AbstractString, default_val)
+    key_str = String(target_key)
     for (k, v) in d
-        string(k) == target_key && return v
+        string(k) == key_str && return v
         if v isa AbstractDict
-            found = find_param_val(v, target_key, nothing)
+            found = find_param_val(v, key_str, nothing)
             found !== nothing && return found
         end
     end
     return default_val
+end
+
+function get_nested_param(d::AbstractDict, dot_path::AbstractString, default_val)
+    parts = split(dot_path, ".")
+    cur = d
+    for part in parts
+        if cur isa AbstractDict && haskey(cur, String(part))
+            cur = cur[String(part)]
+        else
+            return find_param_val(d, parts[end], default_val)
+        end
+    end
+    return cur isa Number ? cur : find_param_val(d, parts[end], default_val)
 end
 
 function set_nested_param!(d::AbstractDict, dot_path::AbstractString, val)
@@ -95,7 +229,7 @@ function set_nested_param!(d::AbstractDict, dot_path::AbstractString, val)
     end
     last_k = String(parts[end])
     old_v = get(cur, last_k, nothing)
-    if last_k in ("LATITUDE", "ALTITUDE") && val isa Number
+    if last_k in ("LATITUDE", "ALTITUDE", "latitude", "altitude") && val isa Number
         cur[last_k] = Float64(val)
     elseif old_v isa Int64 && val isa Number
         cur[last_k] = isinteger(val) ? Int64(val) : Float64(val)
@@ -110,7 +244,7 @@ function coerce_params(incoming::AbstractDict, template::AbstractDict)
     out = Dict{String,Any}()
     for (k, v) in incoming
         key = string(k)
-        if key in ("LATITUDE", "ALTITUDE") && v isa Number
+        if key in ("LATITUDE", "ALTITUDE", "latitude", "altitude") && v isa Number
             out[key] = Float64(v)
         elseif haskey(template, key)
             out[key] = coerce_params(v, template[key])
@@ -126,14 +260,53 @@ coerce_params(v::Number, ::Int64) = isinteger(v) ? Int64(v) : Float64(v)
 coerce_params(v::AbstractVector, tmpl::AbstractVector) = isempty(tmpl) ? collect(v) : [coerce_params(x, tmpl[min(i, length(tmpl))]) for (i, x) in enumerate(v)]
 coerce_params(v, _) = v
 
+# =========================================================================
+# DATABASE & BLOCK SCHEMA (WITH GEOMETRY + POPULATION SCHEDULE)
+# =========================================================================
+function default_population_schedule(planting_date::String, initial_density::Real=136)
+    p_year = try
+        year(Date(first(planting_date, 10)))
+    catch
+        2012
+    end
+    d0 = Float64(initial_density)
+    milestones = [
+        (0, 1.000, "Planting & initial stand establishment"),
+        (3, 0.985, "Supplying & early consolidation"),
+        (6, 0.965, "Immature-to-mature canopy closure"),
+        (10, 0.935, "Peak FFB production phase"),
+        (15, 0.895, "Mid-rotation Ganoderma & windfall attrition"),
+        (20, 0.845, "Mature sanitation thinning"),
+        (25, 0.790, "Pre-replanting stand density")
+    ]
+    sched = Vector{Dict{String,Any}}()
+    prev_d = d0
+    prev_age = 0
+    for (age, factor, note) in milestones
+        dens = round(d0 * factor, digits=1)
+        dt_yrs = max(1, age - prev_age)
+        loss_pct = age == 0 ? 0.0 : round(((prev_d - dens) / prev_d) * 100.0 / dt_yrs, digits=2)
+        push!(sched, Dict{String,Any}(
+            "year" => p_year + age,
+            "age" => age,
+            "density" => dens,
+            "annual_loss_pct" => loss_pct,
+            "note" => note
+        ))
+        prev_d = dens
+        prev_age = age
+    end
+    return sched
+end
+
 function default_db()
     params = YAML.load_file(DEFAULT_PARAM_PATH; dicttype=Dict{String,Any})
     meteo_df = CSV.read(DEFAULT_METEO_PATH, DataFrame)
     dates = Date.(first.(string.(meteo_df.date), 10))
     d_min = string(minimum(dates))
     d_max = string(maximum(dates))
-    lat = Float64(find_param_val(params, "LATITUDE", 0.5))
-    alt = Float64(find_param_val(params, "ALTITUDE", 50.0))
+    lat = Float64(find_param_val(params, "latitude", find_param_val(params, "LATITUDE", 0.97)))
+    alt = Float64(find_param_val(params, "altitude", find_param_val(params, "ALTITUDE", 50.0)))
 
     block_id = gen_id()
     now_str = Dates.format(now(), "yyyy-mm-dd HH:MM:SS")
@@ -155,6 +328,8 @@ function default_db()
         "longitude" => 101.45,
         "altitude" => alt,
         "notes" => "Default calibration site initialized from XPalm reference dataset.",
+        "geometry" => nothing,
+        "population_schedule" => default_population_schedule(d_min, 136),
         "updated_at" => now_str
     )
 
@@ -179,6 +354,15 @@ function load_db()
         db = JSON3.read(raw, Dict{String,Any})
         haskey(db, "observed") || (db["observed"] = Dict{String,Any}())
         haskey(db, "versions") || (db["versions"] = Dict{String,Any}())
+        for b in get(db, "blocks", Any[])
+            haskey(b, "geometry") || (b["geometry"] = nothing)
+            if !haskey(b, "population_schedule") || b["population_schedule"] === nothing
+                b["population_schedule"] = default_population_schedule(
+                    string(get(b, "planting_date", "2012-01-05")),
+                    get(b, "density_palms_ha", 136)
+                )
+            end
+        end
         return db
     end
 end
@@ -191,7 +375,10 @@ function save_db(db::AbstractDict)
     end
 end
 
-function prepare_meteo_df(weather_payload, sim_start_str::String="", sim_end_str::String="")
+# =========================================================================
+# METEO PREPARATION & RH SAFEGUARD
+# =========================================================================
+function prepare_meteo_df(weather_payload, sim_start_str::String="", sim_end_str::String=""; auto_normalize_rh::Bool=false)
     if weather_payload === nothing || isempty(weather_payload)
         meteo_df = CSV.read(DEFAULT_METEO_PATH, DataFrame)
     else
@@ -215,13 +402,50 @@ function prepare_meteo_df(weather_payload, sim_start_str::String="", sim_end_str
     end
 
     if nrow(meteo_df) == 0
-        error("No weather records match simulation dates ($sim_start_str to $sim_end_str). Weather spans $avail_min to $avail_max. Click 'Fit Weather to Sim Dates' or fetch Open-Meteo data.")
+        throw(StructuredError(
+            "WEATHER_DATE_MISMATCH",
+            "Weather & Simulation Date Mismatch",
+            "No weather records match simulation dates ($sim_start_str to $sim_end_str). Weather spans $avail_min to $avail_max.",
+            "Click 'Fit Sim Dates to Weather' or fetch Open-Meteo data for this period.",
+            Dict{String,Any}("tab" => "weather", "field" => "date", "row_index" => 0),
+            Dict{String,Any}("type" => "sync_dates", "label" => "Fit Sim Dates to Weather")
+        ))
     end
 
     for col in names(meteo_df)
         col in ("date", "timestep", "duration") && continue
         meteo_df[!, col] = to_float.(meteo_df[!, col])
     end
+
+    # Server-side RH safeguard (detect percentage > 1.0)
+    rh_cols = [c for c in names(meteo_df) if lowercase(c) in ("rh", "rh_min", "rh_max", "rhmin", "rhmax")]
+    for col in rh_cols
+        vals = meteo_df[!, col]
+        for i in 1:length(vals)
+            v = vals[i]
+            if isfinite(v) && v > 1.0001
+                if auto_normalize_rh
+                    meteo_df[!, col] = vals ./ 100.0
+                    break
+                else
+                    throw(StructuredError(
+                        "RH_OUT_OF_RANGE",
+                        "Relative Humidity > 1.0 Detected",
+                        "Weather Tab -> Column '$(col)', Row $(i) ($(round(v, digits=2))). XPalm requires fractional RH in [0.0, 1.0], not percentage (0-100).",
+                        "Use the 1-click 'Normalize RH (÷ 100)' auto-fix to convert percentage values to fractions.",
+                        Dict{String,Any}(
+                            "tab" => "weather",
+                            "field" => col,
+                            "row_index" => i - 1,
+                            "date" => string(meteo_df.date[i])
+                        ),
+                        Dict{String,Any}("type" => "normalize_rh", "label" => "Normalize RH (÷ 100)")
+                    ))
+                end
+            end
+        end
+    end
+
     meteo_df.duration .= Dates.Day(1)
     meteo_df.timestep .= 1:nrow(meteo_df)
     Weather(meteo_df)
@@ -273,17 +497,40 @@ function run_xpalm_core(params::Dict{String,Any}, meteo_df::DataFrame, vars_dict
     palm = XPalm.Palm(parameters=deepcopy(params))
     sim = xpalm(meteo_df, DataFrame; palm=palm, vars=vars_dict)
 
-    date_lookup = select(meteo_df, [:timestep, :date])
-    date_lookup.date = string.(date_lookup.date)
+    date_vec = string.(meteo_df.date)
+    n_dates = length(date_vec)
+
+    scale_pairs = collect(sim)
+    scale_results = Vector{Pair{String,Any}}(undef, length(scale_pairs))
+
+    Threads.@threads for idx in eachindex(scale_pairs)
+        scale_name, scale_df = scale_pairs[idx]
+        sort!(scale_df, [:node, :timestep])
+        nrows = nrow(scale_df)
+        col_names = String.(names(scale_df))
+        col_vecs = [scale_df[!, c] for c in names(scale_df)]
+        ts_idx = findfirst(==("timestep"), col_names)
+        ts_vec = ts_idx !== nothing ? col_vecs[ts_idx] : nothing
+
+        rows_out = Vector{Dict{String,Any}}(undef, nrows)
+        for r in 1:nrows
+            d = Dict{String,Any}()
+            sizehint!(d, length(col_names) + 1)
+            for c in eachindex(col_names)
+                d[col_names[c]] = sanitize_val(col_vecs[c][r])
+            end
+            if ts_vec !== nothing
+                ts = Int(ts_vec[r])
+                d["date"] = (1 <= ts <= n_dates) ? date_vec[ts] : ""
+            end
+            rows_out[r] = d
+        end
+        scale_results[idx] = string(scale_name) => rows_out
+    end
 
     results = Dict{String,Any}()
-    for (scale_name, scale_df) in sim
-        joined = leftjoin(scale_df, date_lookup, on=:timestep)
-        sort!(joined, [:node, :timestep])
-        results[string(scale_name)] = [
-            Dict(string(k) => sanitize_val(v) for (k, v) in pairs(row))
-            for row in eachrow(joined)
-        ]
+    for p in scale_results
+        results[p.first] = p.second
     end
     return results
 end
@@ -358,9 +605,10 @@ function fetch_open_meteo(lat::Float64, lon::Float64, start_date::String, end_da
     tmax = get_vec(:temperature_2m_max, 32.0)
     tmin = get_vec(:temperature_2m_min, 23.0)
     tmean = get_vec(:temperature_2m_mean, 27.5)
-    rhmax = get_vec(:relative_humidity_2m_max, 92.0)
-    rhmin = get_vec(:relative_humidity_2m_min, 65.0)
-    rhmean = get_vec(:relative_humidity_2m_mean, 80.0)
+    # Normalize Open-Meteo RH (%) -> fractional [0.0, 1.0] for XPalm
+    rhmax = clamp.(get_vec(:relative_humidity_2m_max, 92.0) ./ 100.0, 0.0, 1.0)
+    rhmin = clamp.(get_vec(:relative_humidity_2m_min, 65.0) ./ 100.0, 0.0, 1.0)
+    rhmean = clamp.(get_vec(:relative_humidity_2m_mean, 80.0) ./ 100.0, 0.0, 1.0)
     precip = get_vec(:precipitation_sum, 0.0)
     wind = get_vec(:wind_speed_10m_max, 2.0) ./ 3.6
     rad = get_vec(:shortwave_radiation_sum, 18.0)
@@ -379,17 +627,19 @@ function fetch_open_meteo(lat::Float64, lon::Float64, start_date::String, end_da
             elseif lc in ("t", "tmean", "t_mean", "tas")
                 row[col] = round(tmean[i], digits=2)
             elseif lc in ("rh_max", "rhmax", "hursmax")
-                row[col] = round(rhmax[i], digits=1)
+                row[col] = round(rhmax[i], digits=4)
             elseif lc in ("rh_min", "rhmin", "hursmin")
-                row[col] = round(rhmin[i], digits=1)
+                row[col] = round(rhmin[i], digits=4)
             elseif lc in ("rh", "rh_mean", "rhmean", "hurs")
-                row[col] = round(rhmean[i], digits=1)
+                row[col] = round(rhmean[i], digits=4)
             elseif startswith(lc, "precip") || startswith(lc, "rain") || lc == "pr"
                 row[col] = round(precip[i], digits=2)
             elseif startswith(lc, "wind") || lc == "ws"
                 row[col] = round(wind[i], digits=2)
             elseif lc in ("rg", "ri", "rsds", "rad", "radiation", "solar_radiation")
                 row[col] = round(rad[i], digits=2)
+            elseif lc == "ri_par_f"
+                row[col] = round(rad[i] * 0.48, digits=3)
             else
                 v0 = tmpl_df[1, col]
                 row[col] = v0 isa Number ? Float64(v0) : string(v0)
@@ -401,6 +651,15 @@ function fetch_open_meteo(lat::Float64, lon::Float64, start_date::String, end_da
 end
 
 function discover_variables()
+    cache_path = joinpath(DATA_DIR, "variables_cache.json")
+    if isfile(cache_path)
+        try
+            raw = JSON3.read(read(cache_path, String), Dict{String,Vector{String}})
+            !isempty(raw) && return raw
+        catch
+        end
+    end
+
     scene = xpalm_scene(XPalm.Palm())
     compiled = XPalm.PlantSimEngine.refresh_bindings!(scene)
     objects = Dict(obj.id.value => obj for obj in XPalm.PlantSimEngine.model_objects(scene))
@@ -422,11 +681,78 @@ function discover_variables()
     for vars in values(available)
         sort!(vars; by=lowercase)
     end
+    try
+        open(cache_path, "w") do io
+            JSON3.write(io, available)
+        end
+    catch
+    end
     return available
 end
 
 const CACHED_VARIABLES = discover_variables()
 load_db()
+
+# =========================================================================
+# SANDBOXED JULIA CONSOLE ENVIRONMENT (MATLAB-STYLE COMMAND WINDOW)
+# =========================================================================
+module XPalmConsoleEnv
+    using XPalm, DataFrames, Statistics, YAML, Dates
+    const PlantSimEngine = XPalm.PlantSimEngine
+    ans = nothing
+    params = Dict{String,Any}()
+    weather_df = DataFrame()
+    results = Dict{String,Any}()
+    kpis = Dict{String,Any}()
+    active_block = Dict{String,Any}()
+end
+
+function sync_console_defaults!()
+    lock(CONSOLE_LOCK) do
+        try
+            p = YAML.load_file(DEFAULT_PARAM_PATH; dicttype=Dict{String,Any})
+            df = CSV.read(DEFAULT_METEO_PATH, DataFrame)
+            Core.eval(XPalmConsoleEnv, :(params = $p))
+            Core.eval(XPalmConsoleEnv, :(weather_df = $df))
+        catch
+        end
+    end
+end
+
+function summarize_workspace()
+    items = Dict{String,Any}[]
+    skip_names = Set([:XPalmConsoleEnv, :eval, :include, :XPalm, :PlantSimEngine, :DataFrames, :Statistics, :YAML, :Dates])
+    for sym in names(XPalmConsoleEnv; all=false)
+        sym in skip_names && continue
+        startswith(string(sym), "#") && continue
+        isdefined(XPalmConsoleEnv, sym) || continue
+        val = getfield(XPalmConsoleEnv, sym)
+        val isa Module && continue
+        tname = string(typeof(val))
+        summary = if val isa DataFrame
+            "$(nrow(val))×$(ncol(val)) DataFrame"
+        elseif val isa AbstractDict
+            "$(length(val)) keys"
+        elseif val isa AbstractArray
+            "$(join(size(val), "×")) $(eltype(val))"
+        elseif val isa Number || val isa Bool
+            string(val)
+        elseif val isa AbstractString
+            length(val) > 40 ? first(val, 40) * "…" : val
+        elseif val === nothing
+            "nothing"
+        else
+            tname
+        end
+        push!(items, Dict{String,Any}(
+            "name" => string(sym),
+            "type" => length(tname) > 36 ? first(tname, 36) * "…" : tname,
+            "summary" => summary
+        ))
+    end
+    sort!(items, by=x -> x["name"])
+    return items
+end
 
 function warmup_simulation()
     params = YAML.load_file(DEFAULT_PARAM_PATH; dicttype=Dict{String,Any})
@@ -441,28 +767,65 @@ function warmup_simulation()
     Weather(meteo_df)
     palm = XPalm.Palm(parameters=params)
     xpalm(meteo_df, DataFrame; palm=palm, vars=Dict(:Scene => (:lai,)))
-    println("XPalm simulation engine compiled and ready (threads = ", Threads.nthreads(), ").")
+    sync_console_defaults!()
+    println("ClimSmart XPalm Studio engine compiled and ready (threads = ", Threads.nthreads(), ").")
     flush(stdout)
 end
 
 warmup_simulation()
 
+# =========================================================================
+# STATIC ASSETS & CORE HEALTH / STATE ENDPOINTS
+# =========================================================================
+@get "/assets/{filename}" function(req::HTTP.Request, filename::String)
+    safe_name = basename(filename)
+    fpath = joinpath(PUBLIC_DIR, "assets", safe_name)
+    isfile(fpath) || return HTTP.Response(404, "Asset not found")
+    return file(fpath)
+end
+
+@get "/clim-smart-op-logo.png" function()
+    return file(joinpath(PUBLIC_DIR, "clim-smart-op-logo.png"))
+end
+
+@get "/favicon.ico" function()
+    return file(joinpath(PUBLIC_DIR, "clim-smart-op-logo.png"))
+end
+
+@get "/docs/docs/schema" function()
+    return Oxygen.getschema()
+end
+
 @get "/" function()
-    return file(joinpath(@__DIR__, "public", "index.html"))
+    return file(joinpath(PUBLIC_DIR, "index.html"))
+end
+
+@get "/api/health" function()
+    return Dict(
+        "status" => "ok",
+        "threads" => Threads.nthreads(),
+        "julia_version" => string(VERSION),
+        "xpalm_ready" => true,
+        "uptime_sec" => round(time() - SERVER_START_TIME, digits=1)
+    )
 end
 
 @get "/api/defaults" function()
-    params = YAML.load_file(DEFAULT_PARAM_PATH; dicttype=Dict{String,Any})
-    param_docs = extract_yaml_comments(DEFAULT_PARAM_PATH)
-    meteo_df = CSV.read(DEFAULT_METEO_PATH, DataFrame)
-    meteo_df.date = string.(meteo_df.date)
-    rows = [Dict(string(k) => sanitize_val(v) for (k, v) in pairs(row)) for row in eachrow(meteo_df)]
-    return Dict(
-        "parameters" => params,
-        "parameter_docs" => param_docs,
-        "weather" => rows,
-        "threads" => Threads.nthreads()
-    )
+    try
+        params = YAML.load_file(DEFAULT_PARAM_PATH; dicttype=Dict{String,Any})
+        param_docs = extract_yaml_comments(DEFAULT_PARAM_PATH)
+        meteo_df = CSV.read(DEFAULT_METEO_PATH, DataFrame)
+        meteo_df.date = string.(meteo_df.date)
+        rows = [Dict(string(k) => sanitize_val(v) for (k, v) in pairs(row)) for row in eachrow(meteo_df)]
+        return Dict(
+            "parameters" => params,
+            "parameter_docs" => param_docs,
+            "weather" => rows,
+            "threads" => Threads.nthreads()
+        )
+    catch err
+        return error_response(err; status=500)
+    end
 end
 
 @get "/api/variables" function()
@@ -470,32 +833,37 @@ end
 end
 
 @get "/api/state" function()
-    db = load_db()
-    version_summaries = Dict{String,Any}()
-    for (bid, vlist) in get(db, "versions", Dict{String,Any}())
-        version_summaries[string(bid)] = [
-            Dict(
-                "id" => v["id"],
-                "block_id" => get(v, "block_id", string(bid)),
-                "version_tag" => v["version_tag"],
-                "label" => v["label"],
-                "notes" => get(v, "notes", ""),
-                "created_at" => v["created_at"],
-                "planting_date" => get(v, "planting_date", ""),
-                "sim_start" => get(v, "sim_start", ""),
-                "sim_end" => get(v, "sim_end", ""),
-                "parameters" => get(v, "parameters", Dict()),
-                "variables" => get(v, "variables", Dict()),
-                "weather_summary" => get(v, "weather_summary", Dict()),
-                "kpis" => get(v, "kpis", Dict())
-            ) for v in vlist
-        ]
+    try
+        db = load_db()
+        version_summaries = Dict{String,Any}()
+        for (bid, vlist) in get(db, "versions", Dict{String,Any}())
+            version_summaries[string(bid)] = [
+                Dict(
+                    "id" => v["id"],
+                    "block_id" => get(v, "block_id", string(bid)),
+                    "version_tag" => v["version_tag"],
+                    "label" => v["label"],
+                    "notes" => get(v, "notes", ""),
+                    "created_at" => v["created_at"],
+                    "planting_date" => get(v, "planting_date", ""),
+                    "sim_start" => get(v, "sim_start", ""),
+                    "sim_end" => get(v, "sim_end", ""),
+                    "parameters" => get(v, "parameters", Dict()),
+                    "variables" => get(v, "variables", Dict()),
+                    "weather_summary" => get(v, "weather_summary", Dict()),
+                    "kpis" => get(v, "kpis", Dict())
+                ) for v in vlist
+            ]
+        end
+        return Dict(
+            "blocks" => get(db, "blocks", Any[]),
+            "versions" => version_summaries,
+            "observed" => get(db, "observed", Dict{String,Any}()),
+            "last_simulation" => get(db, "last_simulation", nothing)
+        )
+    catch err
+        return error_response(err; status=500, default_tab="site-library")
     end
-    return Dict(
-        "blocks" => get(db, "blocks", Any[]),
-        "versions" => version_summaries,
-        "observed" => get(db, "observed", Dict{String,Any}())
-    )
 end
 
 @post "/api/blocks" function(req::HTTP.Request)
@@ -504,6 +872,14 @@ end
         db = load_db()
         blocks = db["blocks"]
         now_str = Dates.format(now(), "yyyy-mm-dd HH:MM:SS")
+
+        haskey(payload, "geometry") || (payload["geometry"] = nothing)
+        if !haskey(payload, "population_schedule") || payload["population_schedule"] === nothing
+            payload["population_schedule"] = default_population_schedule(
+                string(get(payload, "planting_date", "2012-01-05")),
+                get(payload, "density_palms_ha", 136)
+            )
+        end
 
         bid = get(payload, "id", "")
         if isempty(string(bid))
@@ -528,7 +904,7 @@ end
         save_db(db)
         return Dict("status" => "ok", "block" => payload)
     catch err
-        return HTTP.Response(400, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err; default_tab="site-library")
     end
 end
 
@@ -546,7 +922,7 @@ end
         save_db(db)
         return Dict("status" => "ok")
     catch err
-        return HTTP.Response(400, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err; default_tab="site-library")
     end
 end
 
@@ -561,7 +937,7 @@ end
         save_db(db)
         return Dict("status" => "ok", "count" => length(rows))
     catch err
-        return HTTP.Response(400, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err; default_tab="validation")
     end
 end
 
@@ -575,7 +951,7 @@ end
         rows, source_label = fetch_open_meteo(lat, lon, s_date, e_date)
         return Dict("status" => "ok", "weather" => rows, "source" => source_label, "count" => length(rows))
     catch err
-        return HTTP.Response(400, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err; default_tab="weather")
     end
 end
 
@@ -613,7 +989,7 @@ end
 
         return Dict("status" => "ok", "id" => vid)
     catch err
-        return HTTP.Response(400, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err)
     end
 end
 
@@ -628,7 +1004,7 @@ end
         idx === nothing && error("Version snapshot not found.")
         return Dict("status" => "ok", "version" => vlist[idx])
     catch err
-        return HTTP.Response(404, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err; status=404)
     end
 end
 
@@ -644,19 +1020,21 @@ end
         end
         return Dict("status" => "ok")
     catch err
-        return HTTP.Response(400, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err)
     end
 end
 
 @post "/api/simulate" function(req::HTTP.Request)
     try
+        t0 = time()
         payload = JSON3.read(read_body(req))
-        template_params = YAML.load_file(DEFAULT_PARAM_PATH; dicttype=Dict{String,Any})
-        params = coerce_params(payload.parameters, template_params)
+        params = coerce_params(payload.parameters, DEFAULT_TEMPLATE_PARAMS)
 
         sim_start_str = haskey(payload, :sim_start) ? string(payload.sim_start) : ""
         sim_end_str = haskey(payload, :sim_end) ? string(payload.sim_end) : ""
-        meteo_df = prepare_meteo_df(payload.weather, sim_start_str, sim_end_str)
+        block_id_str = haskey(payload, :block_id) ? string(payload.block_id) : ""
+        auto_norm = haskey(payload, :auto_normalize_rh) ? Bool(payload.auto_normalize_rh) : false
+        meteo_df = prepare_meteo_df(payload.weather, sim_start_str, sim_end_str; auto_normalize_rh=auto_norm)
 
         vars_dict = Dict{Symbol,Tuple}()
         for (scale_key, var_list) in pairs(payload.variables)
@@ -666,20 +1044,58 @@ end
 
         results = run_xpalm_core(params, meteo_df, vars_dict)
         kpis = compute_kpis(results)
+        elapsed_sec = round(time() - t0, digits=3)
         weather_summary = Dict(
             "rows" => nrow(meteo_df),
             "start_date" => string(minimum(meteo_df.date)),
             "end_date" => string(maximum(meteo_df.date))
         )
 
+        # Persist last simulation & sync Julia Console asynchronously so HTTP response is immediate
+        weather_snapshot = haskey(payload, :weather) ? JSON3.read(JSON3.write(payload.weather), Any) : Any[]
+        @async begin
+            try
+                db = load_db()
+                db["last_simulation"] = Dict{String,Any}(
+                    "block_id" => block_id_str,
+                    "sim_start" => sim_start_str,
+                    "sim_end" => sim_end_str,
+                    "parameters" => params,
+                    "weather" => weather_snapshot,
+                    "results" => results,
+                    "kpis" => kpis,
+                    "weather_summary" => weather_summary,
+                    "elapsed_sec" => elapsed_sec,
+                    "updated_at" => Dates.format(now(), "yyyy-mm-dd HH:MM:SS")
+                )
+                save_db(db)
+            catch
+            end
+            lock(CONSOLE_LOCK) do
+                try
+                    res_df_map = Dict{String,DataFrame}(
+                        k => DataFrame([Dict(Symbol(ck) => cv for (ck, cv) in r) for r in rows])
+                        for (k, rows) in results if !isempty(rows)
+                    )
+                    Core.eval(XPalmConsoleEnv, :(params = $(deepcopy(params))))
+                    Core.eval(XPalmConsoleEnv, :(weather_df = $(copy(meteo_df))))
+                    Core.eval(XPalmConsoleEnv, :(results = $res_df_map))
+                    Core.eval(XPalmConsoleEnv, :(kpis = $(deepcopy(kpis))))
+                catch
+                end
+            end
+        end
+
         return Dict(
             "status" => "ok",
             "results" => results,
             "kpis" => kpis,
+            "elapsed_sec" => elapsed_sec,
+            "threads_used" => Threads.nthreads(),
             "weather_summary" => weather_summary
         )
     catch err
-        return HTTP.Response(400, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err)
     end
 end
 
@@ -705,12 +1121,10 @@ end
             :Plant => (:biomass_bunch_harvested, :leaf_area),
             :Soil => (:ftsw,)
         )
-        # Merge target_var cleanly without duplicates
         existing = collect(get(vars_dict, Symbol(target_scale), ()))
         Symbol(target_var) in existing || push!(existing, Symbol(target_var))
         vars_dict[Symbol(target_scale)] = Tuple(existing)
 
-        # Build parameter factor combinations
         axes = payload.axes
         param_combos = [Dict{String,Any}()]
         for ax in axes
@@ -740,7 +1154,6 @@ end
 
         length(treatments) > 120 && error("Factorial grid has $(length(treatments)) combinations (max 120 per batch).")
 
-        # Precompute climate DataFrames
         climate_dfs = Dict{String,DataFrame}()
         for clim in climates
             cname = string(clim.name)
@@ -763,7 +1176,6 @@ end
             res = run_xpalm_core(p_run, m_df, vars_dict)
             kpis = compute_kpis(res)
 
-            # Extract daily series (node-averaged if multi-node)
             s_rows = get(res, target_scale, Any[])
             by_date = Dict{String,Vector{Float64}}()
             for r in s_rows
@@ -804,12 +1216,12 @@ end
             "series" => series_list
         )
     catch err
-        return HTTP.Response(400, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err; default_tab="factorial")
     end
 end
 
 # =========================================================================
-# 2. PARALLEL DIFFERENTIAL EVOLUTION AUTO-CALIBRATOR
+# 2. 3-STAGE HYBRID AUTO-CALIBRATION ENGINE (LHS + ADAPTIVE DE + NELDER-MEAD)
 # =========================================================================
 @post "/api/calibrate" function(req::HTTP.Request)
     try
@@ -822,11 +1234,44 @@ end
         sim_end_str = haskey(payload, :sim_end) ? string(payload.sim_end) : ""
         meteo_df = prepare_meteo_df(payload.weather, sim_start_str, sim_end_str)
 
-        target_scale = string(payload.target_scale)
-        target_var = string(payload.target_variable)
-        objective = haskey(payload, :objective) ? string(payload.objective) : "rmse"
+        objective = haskey(payload, :objective) ? lowercase(string(payload.objective)) : "nrmse"
         pop_size = clamp(Int(get(payload, :pop_size, 12)), 6, 30)
-        generations = clamp(Int(get(payload, :generations, 8)), 2, 25)
+        generations = clamp(Int(get(payload, :generations, 10)), 2, 30)
+
+        # Support multi-target joint calibration OR single target fallback
+        targets = Tuple{String,String}[]
+        if haskey(payload, :targets) && !isempty(payload.targets)
+            for t in payload.targets
+                push!(targets, (string(t.scale), string(t.variable)))
+            end
+        else
+            push!(targets, (string(payload.target_scale), string(payload.target_variable)))
+        end
+
+        obs_rows = collect(payload.observed)
+        target_obs = Dict{Tuple{String,String},Dict{String,Float64}}()
+        vars_builder = Dict{Symbol,Vector{Symbol}}()
+
+        for (sc, vr) in targets
+            obs_map = Dict{String,Float64}()
+            for r in obs_rows
+                string(r.scale) == sc && string(r.variable) == vr || continue
+                v = to_float(r.value)
+                isfinite(v) && (obs_map[first(string(r.date), 10)] = v)
+            end
+            length(obs_map) < 2 && throw(StructuredError(
+                "CALIBRATION_OBS_MISSING",
+                "Insufficient Observed Data for $(sc).$(vr)",
+                "Need at least 2 observed points matching $(sc).$(vr) for calibration.",
+                "Add or import field observations in the Validation tab before running auto-calibration.",
+                Dict{String,Any}("tab" => "validation", "field" => "$(sc).$(vr)"),
+                nothing
+            ))
+            target_obs[(sc, vr)] = obs_map
+            push!(get!(vars_builder, Symbol(sc), Symbol[]), Symbol(vr))
+        end
+
+        vars_dict = Dict{Symbol,Tuple}(k => Tuple(unique(v)) for (k, v) in vars_builder)
 
         specs = collect(payload.param_specs)
         isempty(specs) && error("Select at least 1 parameter with [min, max] bounds to calibrate.")
@@ -834,87 +1279,160 @@ end
         paths = [string(s.path) for s in specs]
         lb = [Float64(s.min) for s in specs]
         ub = [Float64(s.max) for s in specs]
-
-        obs_rows = collect(payload.observed)
-        obs_by_date = Dict{String,Float64}()
-        for r in obs_rows
-            string(r.scale) == target_scale && string(r.variable) == target_var || continue
-            v = to_float(r.value)
-            isfinite(v) && (obs_by_date[first(string(r.date), 10)] = v)
+        for j in 1:dim
+            lb[j] < ub[j] || error("Invalid bounds for $(paths[j]): min ($(lb[j])) must be strictly less than max ($(ub[j])).")
         end
-        length(obs_by_date) < 2 && error("Need at least 2 observed points matching $(target_scale).$(target_var).")
 
-        vars_dict = Dict{Symbol,Tuple}(Symbol(target_scale) => (Symbol(target_var),))
-
-        function eval_candidate(vec::Vector{Float64})
+        function eval_candidate(vec::Vector{Float64}; collect_parity::Bool=false)
             p_try = deepcopy(base_params)
             for j in 1:dim
                 set_nested_param!(p_try, paths[j], vec[j])
             end
-            res = run_xpalm_core(p_try, meteo_df, vars_dict)
-            s_rows = get(res, target_scale, Any[])
-            pred_map = Dict{String,Vector{Float64}}()
-            for r in s_rows
-                d = string(r["date"])
-                haskey(obs_by_date, d) || continue
-                v = get(r, target_var, nothing)
-                v isa Number && isfinite(v) && push!(get!(pred_map, d, Float64[]), Float64(v))
+            res = try
+                run_xpalm_core(p_try, meteo_df, vars_dict)
+            catch sim_err
+                collect_parity && rethrow(sim_err)
+                return (1e9, Dict{String,Any}(), Dict{String,Any}(), Dict{String,Any}())
             end
 
-            obs_v = Float64[]
-            pred_v = Float64[]
-            for (d, ov) in obs_by_date
-                if haskey(pred_map, d) && !isempty(pred_map[d])
-                    push!(obs_v, ov)
-                    push!(pred_v, mean(pred_map[d]))
+            local per_target = Dict{String,Any}()
+            local target_losses = Float64[]
+            local parity = Dict{String,Any}()
+            local all_obs = Float64[]
+            local all_pred = Float64[]
+
+            for (sc, vr) in targets
+                obs_map = target_obs[(sc, vr)]
+                s_rows = get(res, sc, Any[])
+                pred_map = Dict{String,Vector{Float64}}()
+                for r in s_rows
+                    d = string(r["date"])
+                    haskey(obs_map, d) || continue
+                    v = get(r, vr, nothing)
+                    v isa Number && isfinite(v) && push!(get!(pred_map, d, Float64[]), Float64(v))
                 end
+
+                obs_v = Float64[]
+                pred_v = Float64[]
+                dates_v = String[]
+                for d in sort!(collect(keys(obs_map)))
+                    if haskey(pred_map, d) && !isempty(pred_map[d])
+                        push!(obs_v, obs_map[d])
+                        push!(pred_v, mean(pred_map[d]))
+                        push!(dates_v, d)
+                    end
+                end
+                length(obs_v) < 2 && return (1e9, Dict{String,Any}(), Dict{String,Any}(), Dict{String,Any}())
+
+                m = compute_skill_metrics(obs_v, pred_v)
+                t_key = "$(sc).$(vr)"
+                per_target[t_key] = m
+                append!(all_obs, obs_v)
+                append!(all_pred, pred_v)
+
+                if collect_parity
+                    parity[t_key] = [
+                        Dict("date" => dates_v[k], "obs" => obs_v[k], "pred" => round(pred_v[k], digits=4))
+                        for k in 1:length(dates_v)
+                    ]
+                end
+
+                t_loss = if objective == "nse" && m["nse"] !== nothing
+                    1.0 - Float64(m["nse"])
+                elseif objective == "kge" && m["kge"] !== nothing
+                    1.0 - Float64(m["kge"])
+                elseif objective == "nrmse" || length(targets) > 1
+                    m["nrmse"] !== nothing ? Float64(m["nrmse"]) / 100.0 : Float64(m["rmse"])
+                else
+                    Float64(m["rmse"])
+                end
+                push!(target_losses, isfinite(t_loss) ? t_loss : 1e9)
             end
-            length(obs_v) < 2 && return (1e9, Dict{String,Any}())
-            m = compute_skill_metrics(obs_v, pred_v)
-            loss = if objective == "nse" && m["nse"] !== nothing
-                1.0 - Float64(m["nse"])
-            elseif objective == "kge" && m["kge"] !== nothing
-                1.0 - Float64(m["kge"])
-            else
-                Float64(m["rmse"])
-            end
-            return (isfinite(loss) ? loss : 1e9, m)
+
+            agg_loss = mean(target_losses)
+            primary_key = "$(targets[1][1]).$(targets[1][2])"
+            agg_metrics = length(targets) == 1 ? per_target[primary_key] : compute_skill_metrics(all_obs, all_pred)
+            return (isfinite(agg_loss) ? agg_loss : 1e9, agg_metrics, per_target, parity)
         end
 
         # Baseline skill before optimization
-        init_vec = [Float64(find_param_val(base_params, split(p, ".")[end], (lb[i] + ub[i]) / 2)) for (i, p) in enumerate(paths)]
+        init_vec = [Float64(get_nested_param(base_params, p, (lb[i] + ub[i]) / 2)) for (i, p) in enumerate(paths)]
         init_vec = clamp.(init_vec, lb, ub)
-        (init_loss, init_metrics) = eval_candidate(init_vec)
+        (init_loss, init_metrics, init_per_target, init_parity) = eval_candidate(init_vec; collect_parity=true)
+        if isempty(init_per_target)
+            sim_dates = string.(meteo_df.date)
+            s_min = isempty(sim_dates) ? "N/A" : first(sim_dates)
+            s_max = isempty(sim_dates) ? "N/A" : last(sim_dates)
+            throw(StructuredError(
+                "CALIBRATION_DATE_MISMATCH",
+                "Observed Dates Do Not Overlap Simulation Window",
+                "Fewer than 2 observed data points match the simulated dates ($s_min to $s_max).",
+                "Adjust the Model Time Span in the top toolbar or update observation dates in the Field Obs tab.",
+                Dict{String,Any}("tab" => "calibration", "sim_start" => s_min, "sim_end" => s_max),
+                nothing
+            ))
+        end
 
         rng = MersenneTwister(42)
-        pop = [lb .+ rand(rng, dim) .* (ub .- lb) for _ in 1:pop_size]
-        pop[1] = copy(init_vec)
 
-        losses = fill(1e9, pop_size)
-        metrics_pop = Vector{Dict{String,Any}}(undef, pop_size)
-
-        Threads.@threads for i in 1:pop_size
-            (l, m) = eval_candidate(pop[i])
-            losses[i] = l
-            metrics_pop[i] = m
+        # -----------------------------------------------------------------
+        # STAGE 1: Global Latin Hypercube Screening (4 * pop_size)
+        # -----------------------------------------------------------------
+        n_lhs = 4 * pop_size
+        lhs_pop = [Vector{Float64}(undef, dim) for _ in 1:n_lhs]
+        for j in 1:dim
+            perm = randperm(rng, n_lhs)
+            for i in 1:n_lhs
+                u = (perm[i] - 1 + rand(rng)) / n_lhs
+                lhs_pop[i][j] = lb[j] + u * (ub[j] - lb[j])
+            end
         end
+        lhs_pop[1] = copy(init_vec)
+
+        lhs_losses = fill(1e9, n_lhs)
+        lhs_metrics = Vector{Dict{String,Any}}(undef, n_lhs)
+        Threads.@threads for i in 1:n_lhs
+            (l, m, _, _) = eval_candidate(lhs_pop[i])
+            lhs_losses[i] = l
+            lhs_metrics[i] = m
+        end
+
+        sorted_lhs = sortperm(lhs_losses)
+        pop = [copy(lhs_pop[idx]) for idx in sorted_lhs[1:pop_size]]
+        losses = [lhs_losses[idx] for idx in sorted_lhs[1:pop_size]]
+        metrics_pop = [lhs_metrics[idx] for idx in sorted_lhs[1:pop_size]]
+
+        archive_vecs = copy(lhs_pop)
+        archive_losses = copy(lhs_losses)
 
         history = Dict{String,Any}[]
         best_idx = argmin(losses)
-        push!(history, Dict("gen" => 0, "loss" => sanitize_val(losses[best_idx]), "metrics" => metrics_pop[best_idx]))
+        push!(history, Dict(
+            "gen" => 0,
+            "stage" => "Stage 1: LHS Screening",
+            "loss" => sanitize_val(losses[best_idx]),
+            "init_loss" => sanitize_val(init_loss),
+            "metrics" => metrics_pop[best_idx]
+        ))
 
-        F_mut = 0.7
-        CR = 0.85
+        # -----------------------------------------------------------------
+        # STAGE 2: Adaptive Differential Evolution (DE/best/1/bin)
+        # -----------------------------------------------------------------
         for g in 1:generations
+            frac = g / max(1, generations)
+            F_mut = 0.85 - 0.40 * frac
+            CR = 0.90 - 0.20 * frac
+            g_best = pop[argmin(losses)]
+
             trials = Vector{Vector{Float64}}(undef, pop_size)
             for i in 1:pop_size
                 idxs = filter(x -> x != i, 1:pop_size)
-                r1, r2, r3 = idxs[randperm(rng, length(idxs))[1:3]]
+                r1, r2 = idxs[randperm(rng, length(idxs))[1:2]]
                 j_rand = rand(rng, 1:dim)
                 trial = copy(pop[i])
                 for j in 1:dim
                     if rand(rng) < CR || j == j_rand
-                        v_mut = pop[r1][j] + F_mut * (pop[r2][j] - pop[r3][j])
+                        v_mut = g_best[j] + F_mut * (pop[r1][j] - pop[r2][j])
                         trial[j] = clamp(v_mut, lb[j], ub[j])
                     end
                 end
@@ -924,12 +1442,14 @@ end
             trial_losses = fill(1e9, pop_size)
             trial_metrics = Vector{Dict{String,Any}}(undef, pop_size)
             Threads.@threads for i in 1:pop_size
-                (l, m) = eval_candidate(trials[i])
+                (l, m, _, _) = eval_candidate(trials[i])
                 trial_losses[i] = l
                 trial_metrics[i] = m
             end
 
             for i in 1:pop_size
+                push!(archive_vecs, trials[i])
+                push!(archive_losses, trial_losses[i])
                 if trial_losses[i] <= losses[i]
                     pop[i] = trials[i]
                     losses[i] = trial_losses[i]
@@ -938,36 +1458,105 @@ end
             end
 
             best_idx = argmin(losses)
-            push!(history, Dict("gen" => g, "loss" => sanitize_val(losses[best_idx]), "metrics" => metrics_pop[best_idx]))
+            push!(history, Dict(
+                "gen" => g,
+                "stage" => "Stage 2: Adaptive DE",
+                "loss" => sanitize_val(losses[best_idx]),
+                "metrics" => metrics_pop[best_idx]
+            ))
         end
 
+        # -----------------------------------------------------------------
+        # STAGE 3: Local Coordinate Pattern Polishing
+        # -----------------------------------------------------------------
         best_idx = argmin(losses)
-        best_vec = pop[best_idx]
+        best_vec = copy(pop[best_idx])
+        best_loss = losses[best_idx]
+        best_m = metrics_pop[best_idx]
+
+        for step_frac in (0.04, 0.015, 0.004)
+            probes = Vector{Tuple{Int,Vector{Float64}}}()
+            for j in 1:dim
+                delta = step_frac * (ub[j] - lb[j])
+                for sgn in (-1.0, 1.0)
+                    cand = copy(best_vec)
+                    cand[j] = clamp(cand[j] + sgn * delta, lb[j], ub[j])
+                    push!(probes, (j, cand))
+                end
+            end
+            probe_losses = fill(1e9, length(probes))
+            probe_metrics = Vector{Dict{String,Any}}(undef, length(probes))
+            Threads.@threads for k in 1:length(probes)
+                (l, m, _, _) = eval_candidate(probes[k][2])
+                probe_losses[k] = l
+                probe_metrics[k] = m
+            end
+            p_best = argmin(probe_losses)
+            if probe_losses[p_best] < best_loss
+                best_loss = probe_losses[p_best]
+                best_vec = probes[p_best][2]
+                best_m = probe_metrics[p_best]
+            end
+        end
+
+        push!(history, Dict(
+            "gen" => generations + 1,
+            "stage" => "Stage 3: Local Polish",
+            "loss" => sanitize_val(best_loss),
+            "metrics" => best_m
+        ))
+
+        (_, best_metrics_final, best_per_target, best_parity) = eval_candidate(best_vec; collect_parity=true)
+
+        # Parameter identifiability from top 25% archived candidates
+        top_n = max(3, Int(ceil(0.25 * length(archive_losses))))
+        top_idxs = sortperm(archive_losses)[1:top_n]
+        identifiability = Dict{String,Any}[]
         best_params = deepcopy(base_params)
         fitted_summary = Dict{String,Any}[]
+
         for j in 1:dim
             val_rounded = round(best_vec[j], sigdigits=5)
             set_nested_param!(best_params, paths[j], val_rounded)
+            span = max(1e-9, ub[j] - lb[j])
+            top_vals = [archive_vecs[idx][j] for idx in top_idxs]
+            rel_spread = std(top_vals) / span
+            ident_score = clamp(1.0 - rel_spread * 2.0, 0.0, 1.0)
+
             push!(fitted_summary, Dict(
                 "path" => paths[j],
                 "initial" => round(init_vec[j], sigdigits=5),
                 "calibrated" => val_rounded,
                 "min" => lb[j],
-                "max" => ub[j]
+                "max" => ub[j],
+                "identifiability" => round(ident_score, digits=3)
+            ))
+            push!(identifiability, Dict(
+                "parameter" => split(paths[j], ".")[end],
+                "path" => paths[j],
+                "identifiability" => round(ident_score, digits=3),
+                "top_std_pct" => round(rel_spread * 100.0, digits=1)
             ))
         end
 
         return Dict(
             "status" => "ok",
             "elapsed_sec" => round(time() - t0, digits=2),
+            "total_evaluations" => length(archive_losses) + 3 * 2 * dim,
             "initial_metrics" => init_metrics,
-            "best_metrics" => metrics_pop[best_idx],
+            "best_metrics" => best_metrics_final,
+            "initial_per_target" => init_per_target,
+            "best_per_target" => best_per_target,
+            "initial_parity" => init_parity,
+            "best_parity" => best_parity,
+            "identifiability" => identifiability,
             "fitted" => fitted_summary,
             "best_parameters" => best_params,
+            "convergence_history" => history,
             "history" => history
         )
     catch err
-        return HTTP.Response(400, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err; default_tab="calibration")
     end
 end
 
@@ -996,6 +1585,9 @@ end
         paths = [string(s.path) for s in specs]
         lb = [Float64(s.min) for s in specs]
         ub = [Float64(s.max) for s in specs]
+        for j in 1:k
+            lb[j] < ub[j] || error("Invalid bounds for $(paths[j]): min ($(lb[j])) must be strictly less than max ($(ub[j])).")
+        end
 
         vars_dict = Dict{Symbol,Tuple}(Symbol(target_scale) => (Symbol(target_var),))
 
@@ -1014,7 +1606,6 @@ end
         A = [lb .+ rand(rng, k) .* (ub .- lb) for _ in 1:n_base]
         B = [lb .+ rand(rng, k) .* (ub .- lb) for _ in 1:n_base]
 
-        # Saltelli design: A (n_base), B (n_base), and k cross-matrices AB_i (k * n_base)
         total_runs = n_base * (k + 2)
         design_vecs = Vector{Vector{Float64}}(undef, total_runs)
         for i in 1:n_base
@@ -1035,8 +1626,21 @@ end
         yA = y_all[1:n_base]
         yB = y_all[(n_base+1):(2*n_base)]
         y_combined = filter(isfinite, vcat(yA, yB))
-        var_y = length(y_combined) > 1 ? var(y_combined) : 1.0
-        var_y = var_y > 0 ? var_y : 1.0
+        raw_var = length(y_combined) > 1 ? var(y_combined) : 0.0
+        zero_variance = !(isfinite(raw_var) && raw_var > 1e-12)
+        var_y = zero_variance ? 1.0 : raw_var
+        output_stats = if isempty(y_combined)
+            Dict("n_valid" => 0, "min" => nothing, "max" => nothing, "mean" => nothing, "std" => nothing, "zero_variance" => true)
+        else
+            Dict(
+                "n_valid" => length(y_combined),
+                "min" => round(minimum(y_combined), sigdigits=5),
+                "max" => round(maximum(y_combined), sigdigits=5),
+                "mean" => round(mean(y_combined), sigdigits=5),
+                "std" => round(sqrt(raw_var), sigdigits=5),
+                "zero_variance" => zero_variance
+            )
+        end
 
         indices = Dict{String,Any}[]
         for j in 1:k
@@ -1046,14 +1650,12 @@ end
                 push!(indices, Dict("parameter" => split(paths[j], ".")[end], "path" => paths[j], "S1" => 0.0, "ST" => 0.0, "interaction" => 0.0, "mu_star" => 0.0))
                 continue
             end
-            # Jansen estimators for S1 and ST
             s1_raw = 1.0 - mean([(yB[i] - yAB[i])^2 for i in valid_idx]) / (2.0 * var_y)
             st_raw = mean([(yA[i] - yAB[i])^2 for i in valid_idx]) / (2.0 * var_y)
             s1 = clamp(s1_raw, 0.0, 1.0)
             st = clamp(max(st_raw, s1), 0.0, 1.0)
             inter = max(0.0, st - s1)
 
-            # Morris-style standardized elementary effect
             ee = [abs(yAB[i] - yA[i]) / max(1e-9, abs(B[i][j] - A[i][j]) / (ub[j] - lb[j])) for i in valid_idx]
             mu_star = mean(ee)
 
@@ -1073,10 +1675,11 @@ end
             "status" => "ok",
             "elapsed_sec" => round(time() - t0, digits=2),
             "total_runs" => total_runs,
+            "output_stats" => output_stats,
             "indices" => indices
         )
     catch err
-        return HTTP.Response(400, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err; default_tab="sensitivity")
     end
 end
 
@@ -1109,8 +1712,8 @@ end
             p_b = deepcopy(base_params)
             lat = Float64(get(b, "latitude", 0.5))
             alt = Float64(get(b, "altitude", 50.0))
-            set_nested_param!(p_b, "LATITUDE", lat)
-            set_nested_param!(p_b, "ALTITUDE", alt)
+            set_nested_param!(p_b, "plot.latitude", lat)
+            set_nested_param!(p_b, "plot.altitude", alt)
 
             s_start = string(get(b, "sim_start", ""))
             s_end = string(get(b, "sim_end", ""))
@@ -1160,11 +1763,218 @@ end
             "rollup" => rollup
         )
     catch err
-        return HTTP.Response(400, ["Content-Type" => "application/json"], JSON3.write(Dict("status" => "error", "message" => sprint(showerror, err))))
+        return error_response(err; default_tab="site-library")
+    end
+end
+
+# =========================================================================
+# 5. PROJECT FILE MANAGER ENDPOINTS (~/xpalm-web/data/)
+# =========================================================================
+function safe_data_path(rel_path::AbstractString)
+    clean = replace(string(rel_path), '\\' => '/')
+    clean = lstrip(clean, '/')
+    occursin("..", clean) && error("Path traversal not allowed.")
+    full = abspath(joinpath(DATA_DIR, clean))
+    base = abspath(DATA_DIR)
+    startswith(full, base) || error("Access outside data directory denied.")
+    return full, clean
+end
+
+@get "/api/files" function()
+    try
+        files = Dict{String,Any}[]
+        for (root, _, fnames) in walkdir(DATA_DIR)
+            for fname in fnames
+                full = joinpath(root, fname)
+                rel = replace(relpath(full, DATA_DIR), '\\' => '/')
+                parts = split(rel, '/')
+                cat = length(parts) > 1 ? parts[1] : "database"
+                ext = lowercase(splitext(fname)[2])
+                st = stat(full)
+                preview = ""
+                try
+                    if st.size <= 512_000
+                        raw = read(full, String)
+                        preview = length(raw) > 220 ? first(raw, 220) * "…" : raw
+                    else
+                        preview = "($(round(st.size / 1024, digits=1)) KB binary/large JSON)"
+                    end
+                catch
+                    preview = ""
+                end
+                push!(files, Dict{String,Any}(
+                    "path" => rel,
+                    "name" => fname,
+                    "category" => cat,
+                    "ext" => ext,
+                    "size" => Int(st.size),
+                    "modified_at" => Dates.format(Dates.unix2datetime(st.mtime), "yyyy-mm-dd HH:MM:SS"),
+                    "preview" => preview
+                ))
+            end
+        end
+        sort!(files, by=x -> (x["category"], x["name"]))
+        return Dict("status" => "ok", "categories" => collect(FILE_CATEGORIES), "files" => files)
+    catch err
+        return error_response(err; default_tab="files")
+    end
+end
+
+@get "/api/files/read" function(req::HTTP.Request)
+    try
+        q = HTTP.queryparams(HTTP.URI(req.target))
+        rel_path = get(q, "path", "")
+        isempty(rel_path) && error("Missing 'path' query parameter.")
+        full, clean = safe_data_path(rel_path)
+        isfile(full) || error("File not found: $clean")
+        st = stat(full)
+        content = read(full, String)
+        parts = split(clean, '/')
+        cat = length(parts) > 1 ? parts[1] : "database"
+        return Dict(
+            "status" => "ok",
+            "path" => clean,
+            "name" => basename(full),
+            "category" => cat,
+            "ext" => lowercase(splitext(full)[2]),
+            "size" => Int(st.size),
+            "modified_at" => Dates.format(Dates.unix2datetime(st.mtime), "yyyy-mm-dd HH:MM:SS"),
+            "content" => content
+        )
+    catch err
+        return error_response(err; status=404, default_tab="files")
+    end
+end
+
+@post "/api/files/save" function(req::HTTP.Request)
+    try
+        payload = JSON3.read(read_body(req), Dict{String,Any})
+        cat = string(get(payload, "category", "scripts"))
+        cat in FILE_CATEGORIES || error("Invalid category '$cat'. Must be one of $(join(FILE_CATEGORIES, ", ")).")
+        fname = basename(string(get(payload, "filename", "")))
+        isempty(fname) && error("Filename cannot be empty.")
+        content = string(get(payload, "content", ""))
+
+        rel = joinpath(cat, fname)
+        full, clean = safe_data_path(rel)
+        mkpath(dirname(full))
+        write(full, content)
+        st = stat(full)
+        return Dict(
+            "status" => "ok",
+            "path" => clean,
+            "name" => fname,
+            "category" => cat,
+            "size" => Int(st.size),
+            "modified_at" => Dates.format(Dates.unix2datetime(st.mtime), "yyyy-mm-dd HH:MM:SS")
+        )
+    catch err
+        return error_response(err; default_tab="files")
+    end
+end
+
+@post "/api/files/rename" function(req::HTTP.Request)
+    try
+        payload = JSON3.read(read_body(req), Dict{String,Any})
+        old_rel = string(payload["path"])
+        new_name = basename(string(payload["new_name"]))
+        isempty(new_name) && error("New filename cannot be empty.")
+        old_full, old_clean = safe_data_path(old_rel)
+        isfile(old_full) || error("File not found: $old_clean")
+        basename(old_full) == "workstation_db.json" && error("Cannot rename core database file.")
+
+        new_full = joinpath(dirname(old_full), new_name)
+        mv(old_full, new_full; force=false)
+        new_clean = replace(relpath(new_full, DATA_DIR), '\\' => '/')
+        return Dict("status" => "ok", "path" => new_clean, "name" => new_name)
+    catch err
+        return error_response(err; default_tab="files")
+    end
+end
+
+@post "/api/files/delete" function(req::HTTP.Request)
+    try
+        payload = JSON3.read(read_body(req), Dict{String,Any})
+        rel = string(payload["path"])
+        full, clean = safe_data_path(rel)
+        basename(full) == "workstation_db.json" && error("Cannot delete core database file.")
+        isfile(full) || error("File not found: $clean")
+        rm(full)
+        return Dict("status" => "ok", "deleted" => clean)
+    catch err
+        return error_response(err; default_tab="files")
+    end
+end
+
+# =========================================================================
+# 6. MATLAB-STYLE JULIA COMMAND WINDOW / REPL CONSOLE
+# =========================================================================
+@post "/api/console/eval" function(req::HTTP.Request)
+    payload = JSON3.read(read_body(req), Dict{String,Any})
+    code = string(get(payload, "code", ""))
+
+    lock(CONSOLE_LOCK) do
+        if haskey(payload, "parameters") && payload["parameters"] isa AbstractDict
+            try
+                tmpl = YAML.load_file(DEFAULT_PARAM_PATH; dicttype=Dict{String,Any})
+                p = coerce_params(payload["parameters"], tmpl)
+                Core.eval(XPalmConsoleEnv, :(params = $p))
+            catch
+            end
+        end
+        if haskey(payload, "active_block") && payload["active_block"] isa AbstractDict
+            try
+                blk = Dict{String,Any}(string(k) => v for (k, v) in payload["active_block"])
+                Core.eval(XPalmConsoleEnv, :(active_block = $blk))
+            catch
+            end
+        end
+
+        out_path, out_io = mktemp()
+        err_path, err_io = mktemp()
+        t_start = time_ns()
+        eval_ok = true
+        result_str = ""
+        error_msg = ""
+
+        try
+            val = redirect_stdout(out_io) do
+                redirect_stderr(err_io) do
+                    Base.include_string(XPalmConsoleEnv, code, "CommandWindow")
+                end
+            end
+            Core.eval(XPalmConsoleEnv, :(ans = $(QuoteNode(val))))
+            if val !== nothing
+                raw_repr = sprint(show, MIME("text/plain"), val)
+                result_str = length(raw_repr) > 10000 ? first(raw_repr, 10000) * "\n… [truncated]" : raw_repr
+            end
+        catch err
+            eval_ok = false
+            error_msg = sprint(showerror, err)
+        finally
+            close(out_io)
+            close(err_io)
+        end
+
+        elapsed_ms = round((time_ns() - t_start) / 1e6, digits=2)
+        stdout_txt = isfile(out_path) ? read(out_path, String) : ""
+        stderr_txt = isfile(err_path) ? read(err_path, String) : ""
+        try rm(out_path; force=true) catch end
+        try rm(err_path; force=true) catch end
+
+        return Dict{String,Any}(
+            "status" => eval_ok ? "ok" : "eval_error",
+            "stdout" => stdout_txt,
+            "stderr" => stderr_txt,
+            "result" => result_str,
+            "error" => error_msg,
+            "elapsed_ms" => elapsed_ms,
+            "workspace" => summarize_workspace()
+        )
     end
 end
 
 port = length(ARGS) >= 1 ? parse(Int, ARGS[1]) : 8088
-println("XPalm Studio listening on port ", port)
+println("ClimSmart XPalm Studio listening on port ", port)
 flush(stdout)
-serve(host="100.118.172.58", port=port, docs=false)
+serve(host="100.118.172.58", port=port, docs=true)

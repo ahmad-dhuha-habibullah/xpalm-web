@@ -1,0 +1,151 @@
+@import 'maplibre-gl/dist/maplibre-gl.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html, body, #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: "Segoe UI", "Segoe UI Variable", "Segoe WP";
+    font-size: 14px;
+    line-height: 1.5;
+    background-color: #f3f5f3;
+    color: #161e16;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  code, pre, .font-mono {
+    font-family: "Segoe UI Mono";
+  }
+
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline: 2px solid #2d7a22;
+    outline-offset: 1px;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Enterprise Light-Mode Scientific Workstation Chrome */
+.ws-bevel-toolbar {
+  background: #ffffff;
+  border-bottom: 1px solid #d7ded6;
+  box-shadow: 0 1px 2px rgba(16, 24, 16, 0.04);
+}
+
+.ws-panel {
+  background-color: #ffffff;
+  border: 1px solid #d5ddd3;
+  border-radius: 6px;
+  box-shadow: 0 1px 3px rgba(16, 24, 16, 0.05);
+}
+
+.ws-panel-header {
+  background: #f8faf8;
+  border-bottom: 1px solid #e2e8e0;
+}
+
+.ws-recessed-bar {
+  background-color: #f4f6f4;
+  border-top: 1px solid #d5ddd3;
+}
+
+.ws-btn {
+  background: #ffffff;
+  border: 1px solid #cbd5cb;
+  border-radius: 5px;
+  transition: all 140ms ease;
+}
+.ws-btn:hover:not(:disabled) {
+  background: #f6faf6;
+  border-color: #1b5e20;
+}
+.ws-btn:active:not(:disabled) {
+  background: #ebf2eb;
+}
+
+.ws-btn-primary {
+  background: #1b5e20;
+  border: 1px solid #144718;
+  border-radius: 5px;
+  color: #ffffff;
+  transition: all 140ms ease;
+}
+.ws-btn-primary:hover:not(:disabled) {
+  background: #237329;
+}
+
+.ws-btn-orange {
+  background: #e05a11;
+  border: 1px solid #b8460b;
+  border-radius: 5px;
+  color: #ffffff;
+  transition: all 140ms ease;
+}
+.ws-btn-orange:hover:not(:disabled) {
+  background: #f0671c;
+}
+
+/* Shimmer Skeleton */
+@keyframes ws-shimmer {
+  0% { background-position: -400px 0; }
+  100% { background-position: 400px 0; }
+}
+.ws-skeleton {
+  background: linear-gradient(90deg, #dde2da 25%, #ecefe9 50%, #dde2da 75%);
+  background-size: 800px 100%;
+  animation: ws-shimmer 1.4s infinite linear;
+}
+
+/* Pulse Error Location */
+@keyframes ws-pulse-error {
+  0%, 100% { box-shadow: 0 0 0 2px #dc2626; }
+  50% { box-shadow: 0 0 0 6px rgba(220, 38, 38, 0.25); }
+}
+.ws-error-pulse {
+  animation: ws-pulse-error 0.9s ease-in-out 4;
+  border-color: #dc2626 !important;
+  background-color: #fef2f2 !important;
+}
+
+/* Tabular numbers */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom Range Slider */
+input[type='range'].ws-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 3px;
+  background: #cdd5ca;
+  outline: none;
+}
+input[type='range'].ws-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 2px;
+  background: #2d7a22;
+  border: 1px solid #164210;
+  cursor: pointer;
+}
+input[type='range'].ws-slider::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 2px;
+  background: #2d7a22;
+  border: 1px solid #164210;
+  cursor: pointer;
+}

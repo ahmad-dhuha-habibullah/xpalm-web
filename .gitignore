@@ -1,0 +1,27 @@
+# Node / Vite dependencies & build caches
+node_modules/
+frontend/node_modules/
+frontend/.vite/
+*.tsbuildinfo
+
+# Agent CLI local folders
+.agents/
+
+# Julia environment & coverage files
+.julia/
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+
+# Runtime caches, temporary snapshots, and logs
+data/snapshots/
+data/variables_cache.json
+*.log
+*.tmp
+
+# Environment secrets & OS metadata
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
