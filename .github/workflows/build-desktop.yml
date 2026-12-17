@@ -64,8 +64,8 @@ jobs:
         shell: bash
         run: |
           TARGET="${{ inputs.target }}"
-          WIN='{"platform":"windows-latest","rust_target":"x86_64-pc-windows-msvc","sidecar_src":"build/xpalm-server/bin/xpalm-server.exe","sidecar_dst":"frontend/src-tauri/binaries/xpalm-server-x86_64-pc-windows-msvc.exe","julia_arch":"x64"}'
-          MAC='{"platform":"macos-latest","rust_target":"aarch64-apple-darwin","sidecar_src":"build/xpalm-server/bin/xpalm-server","sidecar_dst":"frontend/src-tauri/binaries/xpalm-server-aarch64-apple-darwin","julia_arch":"default"}'
+          WIN='{"platform":"windows-latest","rust_target":"x86_64-pc-windows-msvc","sidecar_src":"build/xpalm-server/bin/xpalm-server.exe","sidecar_dst":"frontend/src-tauri/binaries/xpalm-server-x86_64-pc-windows-msvc.exe","julia_arch":"x64","bundle_args":"--bundles nsis"}'
+          MAC='{"platform":"macos-latest","rust_target":"aarch64-apple-darwin","sidecar_src":"build/xpalm-server/bin/xpalm-server","sidecar_dst":"frontend/src-tauri/binaries/xpalm-server-aarch64-apple-darwin","julia_arch":"default","bundle_args":""}'
           if [ "$TARGET" = "windows" ]; then
             echo "matrix=[$WIN]" >> "$GITHUB_OUTPUT"
           elif [ "$TARGET" = "macos" ]; then
@@ -135,6 +135,7 @@ jobs:
           fi
           rm -rf frontend/src-tauri/binaries/xpalm-server-bundle
           cp -r build/xpalm-server frontend/src-tauri/binaries/xpalm-server-bundle
+          find frontend/src-tauri/binaries/xpalm-server-bundle -type d -path "*/lib/python*/test" -exec rm -rf {} + 2>/dev/null || true
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -157,4 +158,4 @@ jobs:
           releaseBody: "Unsigned desktop builds for Windows and macOS testing."
           releaseDraft: true
           prerelease: true
-          args: --target ${{ matrix.rust_target }}
+          args: --target ${{ matrix.rust_target }} ${{ matrix.bundle_args }}
