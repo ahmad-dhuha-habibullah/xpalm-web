@@ -568,6 +568,7 @@ export default function App() {
           )}
           {undockedPanel === 'wiki' && (
             <WikiArchitecturePanel
+              availableVars={availableVars}
               onJumpToParam={(p) => setFocusParamPath(p)}
               isUndocked
             />
@@ -986,6 +987,7 @@ export default function App() {
 
             {activeTab === 'wiki' && (
               <WikiArchitecturePanel
+                availableVars={availableVars}
                 onJumpToParam={(p) => setFocusParamPath(p)}
                 onPlotVariable={() => setActiveTab('plotter')}
                 onUndock={() => handleUndock('wiki')}

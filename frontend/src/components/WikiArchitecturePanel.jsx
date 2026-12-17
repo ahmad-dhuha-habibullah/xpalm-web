@@ -84,7 +84,72 @@ const FSPM_PROCESSES = [
   }
 ];
 
+
+const DERIVED_OUTPUT_DOCS = [
+  {
+    scale: 'Plant',
+    variable: 'yield_kg_ha',
+    unit: 'kg/ha',
+    meaning: 'Derived daily dry bunch yield per hectare: (biomass_bunch_harvested / 1000) × stand density (palms/ha) from the block population schedule.'
+  },
+  {
+    scale: 'Plant',
+    variable: 'yield_t_ha',
+    unit: 't/ha',
+    meaning: 'Derived daily dry bunch yield in metric tonnes per hectare (yield_kg_ha / 1000).'
+  },
+  {
+    scale: 'Plant',
+    variable: 'yield_ffb_t_ha',
+    unit: 't FFB/ha',
+    meaning: 'Derived daily Fresh Fruit Bunch (wet) yield estimate assuming a 0.48 dry-matter fraction (yield_t_ha / 0.48).'
+  },
+  {
+    scale: 'AnnualOutput',
+    variable: 'AnnualYield_kg_ha',
+    unit: 'kg/ha/yr',
+    meaning: 'Calendar-year sum of dry bunch yield per hectare (APSIMX-style annual rollup).'
+  },
+  {
+    scale: 'AnnualOutput',
+    variable: 'AnnualYield_dry_t_ha',
+    unit: 't/ha/yr',
+    meaning: 'Calendar-year sum of dry bunch yield in tonnes per hectare.'
+  },
+  {
+    scale: 'AnnualOutput',
+    variable: 'AnnualYield_FFB_t_ha',
+    unit: 't FFB/ha/yr',
+    meaning: 'Calendar-year sum of estimated Fresh Fruit Bunch yield in tonnes per hectare (equivalent to APSIMX AnnualYield).'
+  }
+];
+
+function inferUnitAndMeaning(scale, variable) {
+  const v = String(variable);
+  const lc = v.toLowerCase();
+  const pretty = v.replace(/_/g, ' ');
+  let unit = '-';
+  if (lc.includes('biomass')) unit = lc.includes('cum') ? 'g (cum.)' : 'g';
+  else if (lc.includes('leaf_area') || lc.endsWith('_area')) unit = 'm²';
+  else if (lc === 'lai') unit = 'm²/m²';
+  else if (lc.includes('appfd') || lc.includes('par')) unit = 'mol/m²/d';
+  else if (lc.includes('tt_') || lc.includes('thermal')) unit = '°C·d';
+  else if (lc.includes('ftsw')) unit = '0–1';
+  else if (lc.includes('transpiration') || lc.includes('et0') || lc.includes('drainage')) unit = 'mm/d';
+  else if (lc.includes('temp')) unit = '°C';
+  else if (lc.includes('count') || lc.startsWith('n_')) unit = 'count';
+  else if (lc.includes('ratio') || lc.includes('fraction')) unit = '0–1';
+
+  return {
+    scale,
+    variable: v,
+    unit,
+    meaning: `Auto-indexed ${scale}-scale variable from XPalm.jl (${pretty}). Enable it under Output Variables in the Plotter and run a simulation to record it.`
+  };
+}
+
 export function WikiArchitecturePanel({
+  availableVars = {},
   onJumpToParam,
   onPlotVariable,
   isUndocked = false,
@@ -102,12 +167,39 @@ export function WikiArchitecturePanel({
       .filter((p) => !q || p.path.toLowerCase().includes(q) || p.label.toLowerCase().includes(q) || p.module.toLowerCase().includes(q));
   }, [search]);
 
+  const allOutputDocs = useMemo(() => {
+    const seen = new Set();
+    const merged = [];
+    const pushUnique = (item) => {
+      if (!item || !item.scale || !item.variable) return;
+      const key = `${item.scale}.${item.variable}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      merged.push(item);
+    };
+
+    for (const item of OUTPUT_VARIABLES_REFERENCE || []) pushUnique(item);
+    for (const item of DERIVED_OUTPUT_DOCS) pushUnique(item);
+
+    for (const scale of Object.keys(availableVars || {}).sort()) {
+      const vars = Array.isArray(availableVars[scale]) ? availableVars[scale] : [];
+      for (const v of vars) {
+        pushUnique(inferUnitAndMeaning(scale, v));
+      }
+    }
+    return merged;
+  }, [availableVars]);
+
   const varList = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return OUTPUT_VARIABLES_REFERENCE.filter(
-      (v) => !q || v.scale.toLowerCase().includes(q) || v.variable.toLowerCase().includes(q) || v.desc.toLowerCase().includes(q)
+    if (!q) return allOutputDocs;
+    return allOutputDocs.filter(
+      (o) =>
+        String(o.scale || '').toLowerCase().includes(q) ||
+        String(o.variable || '').toLowerCase().includes(q) ||
+        String(o.meaning || '').toLowerCase().includes(q)
     );
-  }, [search]);
+  }, [search, allOutputDocs]);
 
   return (
     <div className="flex flex-col h-full ws-panel overflow-hidden">
