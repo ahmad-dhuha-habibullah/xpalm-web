@@ -1194,7 +1194,7 @@ end
                     "sim_end" => sim_end_str,
                     "parameters" => params,
                     "weather" => weather_snapshot,
-                    "results" => results,
+                    "results" => Dict{String,Any}(k => v for (k, v) in results if k in ("Scene", "Soil", "Plant", "AnnualOutput") || (v isa AbstractVector && length(v) <= 20000)),
                     "kpis" => kpis,
                     "weather_summary" => weather_summary,
                     "elapsed_sec" => elapsed_sec,
