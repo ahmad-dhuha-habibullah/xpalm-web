@@ -135,7 +135,16 @@ jobs:
           fi
           rm -rf frontend/src-tauri/binaries/xpalm-server-bundle
           cp -r build/xpalm-server frontend/src-tauri/binaries/xpalm-server-bundle
-          find frontend/src-tauri/binaries/xpalm-server-bundle -type d -path "*/lib/python*/test" -exec rm -rf {} + 2>/dev/null || true
+          BUNDLE="frontend/src-tauri/binaries/xpalm-server-bundle"
+          find "$BUNDLE" -type d \( \
+            -path "*/lib/python*/test" -o \
+            -path "*/mingw64/include" -o \
+            -path "*/mingw64/lib/gcc" -o \
+            -path "*/mingw64/share" -o \
+            -path "*/mingw64/opt/lib/python*/test" \
+          \) -exec rm -rf {} + 2>/dev/null || true
+          find "$BUNDLE" -type f -name "*.hpp" -delete 2>/dev/null || true
+          echo "Cleaned build-time headers/tests from staged bundle."
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
