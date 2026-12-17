@@ -1,3 +1,4 @@
+import { API_BASE } from '../api';
 import React, { useState, useRef, useEffect } from 'react';
 import { SegoeIcon } from './SegoeIcon';
 
@@ -52,7 +53,7 @@ export function JuliaConsolePanel({
     setRunning(true);
 
     try {
-      const res = await fetch('/api/console/eval', {
+      const res = await fetch(`${API_BASE}/api/console/eval`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

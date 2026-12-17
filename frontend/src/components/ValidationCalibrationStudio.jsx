@@ -1,3 +1,4 @@
+import { API_BASE } from '../api';
 import React, { useMemo, useState } from 'react';
 import {
   ResponsiveContainer,
@@ -201,7 +202,7 @@ export function ValidationCalibrationStudio({
   const runCalibration = async () => {
     setCalibRunning(true);
     try {
-      const res = await fetch('/api/calibrate', {
+      const res = await fetch(`${API_BASE}/api/calibrate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -235,7 +236,7 @@ export function ValidationCalibrationStudio({
   const runSensitivity = async () => {
     setSensRunning(true);
     try {
-      const res = await fetch('/api/sensitivity', {
+      const res = await fetch(`${API_BASE}/api/sensitivity`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -267,7 +268,7 @@ export function ValidationCalibrationStudio({
     setFactRunning(true);
     try {
       const vals = factVals.split(',').map((s) => parseFloat(s.trim())).filter(Number.isFinite);
-      const res = await fetch('/api/factorial', {
+      const res = await fetch(`${API_BASE}/api/factorial`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

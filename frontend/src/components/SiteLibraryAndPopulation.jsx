@@ -1,3 +1,4 @@
+import { API_BASE } from '../api';
 import React, { useMemo, useState } from 'react';
 import {
   ResponsiveContainer,
@@ -205,7 +206,7 @@ export function SiteLibraryAndPopulation({
   const runBatchRollup = async () => {
     setBatchLoading(true);
     try {
-      const res = await fetch('/api/batch-blocks', {
+      const res = await fetch(`${API_BASE}/api/batch-blocks`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ parameters, weather })

@@ -1,3 +1,4 @@
+import { API_BASE } from './api';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import { SegoeIcon } from './components/SegoeIcon';
@@ -116,7 +117,7 @@ export default function App() {
       setSimRunning(true);
       const t0 = performance.now();
       try {
-        const res = await fetch('/api/simulate', {
+        const res = await fetch(`${API_BASE}/api/simulate`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -152,7 +153,7 @@ export default function App() {
 
   const refreshFiles = useCallback(async () => {
     try {
-      const res = await fetch('/api/files');
+      const res = await fetch(`${API_BASE}/api/files`);
       const data = await res.json();
       if (data.files) setFiles(data.files);
     } catch {
@@ -166,14 +167,14 @@ export default function App() {
     (async () => {
       try {
         updateStage('health', 'active');
-        const hRes = await fetch('/api/health');
+        const hRes = await fetch(`${API_BASE}/api/health`);
         const hData = await hRes.json();
         if (cancelled) return;
         setHealth(hData);
         updateStage('health', 'done', `${hData.threads} threads`);
 
         updateStage('defaults', 'active');
-        const [defRes, varRes] = await Promise.all([fetch('/api/defaults'), fetch('/api/variables')]);
+        const [defRes, varRes] = await Promise.all([fetch(`${API_BASE}/api/defaults`), fetch(`${API_BASE}/api/variables`)]);
         const defData = await defRes.json();
         const varData = await varRes.json();
         if (cancelled) return;
@@ -191,7 +192,7 @@ export default function App() {
         updateStage('defaults', 'done', `${Object.keys(varData || {}).length} scales`);
 
         updateStage('state', 'active');
-        const [stRes, filesRes] = await Promise.all([fetch('/api/state'), fetch('/api/files')]);
+        const [stRes, filesRes] = await Promise.all([fetch(`${API_BASE}/api/state`), fetch(`${API_BASE}/api/files`)]);
         const stData = await stRes.json();
         const filesData = await filesRes.json();
         if (cancelled) return;
@@ -319,7 +320,7 @@ export default function App() {
     }
     setFetchingWeather(true);
     try {
-      const res = await fetch('/api/weather/fetch', {
+      const res = await fetch(`${API_BASE}/api/weather/fetch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(config)
@@ -353,7 +354,7 @@ export default function App() {
 
   const handleSaveBlock = async (blockPayload) => {
     try {
-      const res = await fetch('/api/blocks', {
+      const res = await fetch(`${API_BASE}/api/blocks`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(blockPayload)
@@ -378,12 +379,12 @@ export default function App() {
 
   const handleDeleteBlock = async (id) => {
     try {
-      await fetch('/api/blocks/delete', {
+      await fetch(`${API_BASE}/api/blocks/delete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id })
       });
-      const st = await (await fetch('/api/state')).json();
+      const st = await (await fetch(`${API_BASE}/api/state`)).json();
       setBlocks(st.blocks || []);
       setActiveBlock((st.blocks || [])[0] || null);
     } catch (err) {
@@ -397,7 +398,7 @@ export default function App() {
     setObservedByBlock(nextMap);
     saveSharedSnapshot('observedByBlock', nextMap);
     broadcastState('observedByBlock', nextMap);
-    await fetch('/api/observed', {
+    await fetch(`${API_BASE}/api/observed`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ block_id: activeBlock.id, rows })
@@ -408,7 +409,7 @@ export default function App() {
     if (!activeBlock) return;
     const label = customLabel || `Snapshot ${new Date().toLocaleTimeString()}`;
     try {
-      const res = await fetch('/api/versions', {
+      const res = await fetch(`${API_BASE}/api/versions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -431,7 +432,7 @@ export default function App() {
       });
       const data = await res.json();
       if (data.status === 'ok') {
-        const st = await (await fetch('/api/state')).json();
+        const st = await (await fetch(`${API_BASE}/api/state`)).json();
         setVersionsByBlock(st.versions || {});
         notifyStatus(`Committed snapshot: ${label}`);
       }
@@ -459,7 +460,7 @@ export default function App() {
     } else if (category === 'scripts') {
       filename = filename || `console_script_${Date.now()}.jl`;
     }
-    await fetch('/api/files/save', {
+    await fetch(`${API_BASE}/api/files/save`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ category, filename, content: content || '' })
@@ -981,7 +982,7 @@ export default function App() {
                   }
                 }}
                 onRenameFile={async (path, newName) => {
-                  await fetch('/api/files/rename', {
+                  await fetch(`${API_BASE}/api/files/rename`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ path, new_name: newName })
@@ -989,7 +990,7 @@ export default function App() {
                   refreshFiles();
                 }}
                 onDeleteFile={async (path) => {
-                  await fetch('/api/files/delete', {
+                  await fetch(`${API_BASE}/api/files/delete`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ path })
@@ -1055,7 +1056,7 @@ export default function App() {
                   <div className="flex items-center gap-2 pt-1">
                     <button
                       onClick={async () => {
-                        const res = await fetch('/api/versions/get', {
+                        const res = await fetch(`${API_BASE}/api/versions/get`, {
                           method: 'POST',
                           headers: { 'Content-Type': 'application/json' },
                           body: JSON.stringify({ block_id: activeBlock.id, id: v.id })
@@ -1072,7 +1073,7 @@ export default function App() {
                     </button>
                     <button
                       onClick={async () => {
-                        const res = await fetch('/api/versions/get', {
+                        const res = await fetch(`${API_BASE}/api/versions/get`, {
                           method: 'POST',
                           headers: { 'Content-Type': 'application/json' },
                           body: JSON.stringify({ block_id: activeBlock.id, id: v.id })

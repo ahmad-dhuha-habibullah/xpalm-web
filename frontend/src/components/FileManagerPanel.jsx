@@ -1,3 +1,4 @@
+import { API_BASE } from '../api';
 import React, { useMemo, useState } from 'react';
 import { SegoeIcon } from './SegoeIcon';
 import { SkeletonTable } from './Skeleton';
@@ -68,7 +69,7 @@ export function FileManagerPanel({
     setSelectedFile(f);
     setLoadingPreview(true);
     try {
-      const res = await fetch(`/api/files/read?path=${encodeURIComponent(f.path)}`);
+      const res = await fetch(`${API_BASE}/api/files/read?path=${encodeURIComponent(f.path)}`);
       const data = await res.json();
       setPreviewContent(data.content || '');
     } catch {
