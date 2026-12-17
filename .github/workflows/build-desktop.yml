@@ -12,7 +12,42 @@ permissions:
   contents: write
 
 jobs:
+  frontend-preflight:
+    name: Frontend & Config Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate required Tauri config & icons
+        shell: bash
+        run: |
+          if [ ! -f "frontend/src-tauri/tauri.conf.json" ]; then
+            echo "::error::Missing frontend/src-tauri/tauri.conf.json."
+            exit 1
+          fi
+          if [ ! -f "frontend/src-tauri/icons/icon.png" ]; then
+            echo "::error::Missing frontend/src-tauri/icons/icon.png."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Verify frontend build
+        working-directory: frontend
+        shell: bash
+        run: |
+          npm ci
+          npm run build
+
   build-tauri:
+    needs: frontend-preflight
     strategy:
       fail-fast: false
       matrix:
@@ -41,30 +76,34 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install frontend dependencies & build UI
+        working-directory: frontend
+        shell: bash
+        run: |
+          npm ci
+          npm run build
+
+      - name: Cache Julia PackageCompiler sidecar
+        id: cache-julia-sidecar
+        uses: actions/cache@v4
         with:
-          targets: ${{ matrix.rust_target }}
+          path: build/xpalm-server
+          key: julia-sidecar-${{ matrix.rust_target }}-${{ hashFiles('Project.toml', 'Manifest.toml', 'server.jl', 'build_app.jl') }}
 
       - name: Setup Julia 1.13
+        if: steps.cache-julia-sidecar.outputs.cache-hit != 'true'
         uses: julia-actions/setup-julia@v3
         with:
           version: "1.13"
           arch: ${{ matrix.julia_arch }}
 
-      - name: Validate required Tauri config exists
-        shell: bash
-        run: |
-          if [ ! -f "frontend/src-tauri/tauri.conf.json" ]; then
-            echo "::error::Missing frontend/src-tauri/tauri.conf.json. Run 'npx tauri init' inside frontend/ and commit src-tauri/ first."
-            exit 1
-          fi
-
       - name: Instantiate Julia dependencies
+        if: steps.cache-julia-sidecar.outputs.cache-hit != 'true'
         shell: bash
         run: julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
 
       - name: Build Julia server bundle (PackageCompiler)
+        if: steps.cache-julia-sidecar.outputs.cache-hit != 'true'
         shell: bash
         run: julia --project=. build_app.jl
 
@@ -79,12 +118,15 @@ jobs:
           rm -rf frontend/src-tauri/binaries/xpalm-server-bundle
           cp -r build/xpalm-server frontend/src-tauri/binaries/xpalm-server-bundle
 
-      - name: Install frontend dependencies & build UI
-        working-directory: frontend
-        shell: bash
-        run: |
-          npm ci
-          npm run build
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: frontend/src-tauri
 
       - name: Build Tauri v2 desktop bundle & upload to Release
         uses: tauri-apps/tauri-action@v1
