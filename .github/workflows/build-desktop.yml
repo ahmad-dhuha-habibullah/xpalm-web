@@ -7,6 +7,15 @@ on:
         description: "Release tag name (e.g. v0.1.0)"
         required: true
         default: "v0.1.0-demo"
+      target:
+        description: "Which platform(s) to build"
+        required: true
+        default: "windows"
+        type: choice
+        options:
+          - windows
+          - macos
+          - both
 
 permissions:
   contents: write
@@ -64,6 +73,10 @@ jobs:
             sidecar_src: build/xpalm-server/bin/xpalm-server
             sidecar_dst: frontend/src-tauri/binaries/xpalm-server-aarch64-apple-darwin
             julia_arch: default
+    if: |
+      inputs.target == 'both' ||
+      (inputs.target == 'windows' && matrix.platform == 'windows-latest') ||
+      (inputs.target == 'macos' && matrix.platform == 'macos-latest')
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 90
 
