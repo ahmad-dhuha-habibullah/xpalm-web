@@ -27,12 +27,6 @@ jobs:
             sidecar_src: build/xpalm-server/bin/xpalm-server
             sidecar_dst: frontend/src-tauri/binaries/xpalm-server-aarch64-apple-darwin
             julia_arch: default
-          - platform: macos-15-intel
-            rust_target: x86_64-apple-darwin
-            sidecar_src: build/xpalm-server/bin/xpalm-server
-            sidecar_dst: frontend/src-tauri/binaries/xpalm-server-x86_64-apple-darwin
-            julia_arch: x64
-
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 90
 
