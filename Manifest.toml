@@ -2,7 +2,7 @@
 
 julia_version = "1.13.5"
 manifest_format = "2.1"
-project_hash = "6df493b4106880121fa13a93d90a40ca07058fac"
+project_hash = "b5a1d12a0701c8f34e0b80e2636e858c2827bbf4"
 
 [[deps.AbstractTrees]]
 git-tree-sha1 = "2d9c9a55f9c93e8887ad391fbae72f8ef55e1177"
@@ -1097,6 +1097,12 @@ version = "0.7.0"
 
     [deps.XPalm.weakdeps]
     Pluto = "c3e4b0f8-55cb-11ea-2926-15256bba5781"
+
+[[deps.XPalmServer]]
+deps = ["CSV", "DataFrames", "HTTP", "JSON3", "Oxygen", "PlantMeteo", "XPalm", "XPalmServer", "YAML"]
+path = "."
+uuid = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+version = "0.1.0"
 
 [[deps.YAML]]
 deps = ["Base64", "Dates", "Printf", "StringEncodings"]
