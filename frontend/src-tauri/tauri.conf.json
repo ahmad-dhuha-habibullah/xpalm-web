@@ -27,6 +27,17 @@
     "targets": "all",
     "externalBin": [
       "binaries/xpalm-server"
+    ],
+    "fileAssociations": [
+      {
+        "ext": [
+          "climsmartOP"
+        ],
+        "name": "ClimSmart XPalm Configuration",
+        "description": "ClimSmart XPalm Studio parameter profile",
+        "mimeType": "application/x-climsmart-op",
+        "role": "Editor"
+      }
     ]
   }
 }

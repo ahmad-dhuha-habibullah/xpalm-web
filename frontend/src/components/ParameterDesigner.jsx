@@ -2,6 +2,7 @@ import React, { useMemo, useState, useEffect, useRef } from 'react';
 import { SegoeIcon } from './SegoeIcon';
 import { PHYSIOLOGICAL_MODULES, inferParamMeta } from '../data/parameterCatalog';
 import { SkeletonCard } from './Skeleton';
+import { exportClimSmartOP, importClimSmartOP } from '../utils/climsmartFile';
 
 function flattenParams(obj, prefix = '') {
   const entries = [];
@@ -135,7 +136,44 @@ export function ParameterDesigner({
     return items.filter((it) => {
       if (onlyModified && !it.isModified) return false;
       if (!q) return true;
-      return (
+      const climsmartInputRef = useRef(null);
+  const [ioNotice, setIoNotice] = useState('');
+
+  const handleExportClimSmartOP = () => {
+    try {
+      exportClimSmartOP(parameters || {}, 'xpalm-config');
+      setIoNotice('Exported .climsmartOP');
+      setTimeout(() => setIoNotice(''), 2500);
+    } catch (err) {
+      setIoNotice('Export failed');
+      setTimeout(() => setIoNotice(''), 3000);
+    }
+  };
+
+  const handleImportClimSmartOP = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const { parameters: nextParams } = await importClimSmartOP(file);
+      const flat = flattenParams(nextParams);
+      if (flat.length === 0) {
+        setIoNotice('No numeric params found');
+        return;
+      }
+      for (const item of flat) {
+        onChangeParam(item.path, item.value);
+      }
+      setIoNotice(`Loaded ${flat.length} params`);
+      setTimeout(() => setIoNotice(''), 3000);
+    } catch (err) {
+      setIoNotice(err.message || 'Invalid .climsmartOP');
+      setTimeout(() => setIoNotice(''), 3500);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  return (
         it.path.toLowerCase().includes(q) ||
         it.meta.label.toLowerCase().includes(q) ||
         it.meta.module.toLowerCase().includes(q)
@@ -233,6 +271,40 @@ export function ParameterDesigner({
             : 'border-slate-200 hover:border-slate-300'
         }`}
       >
+      <div className="flex items-center justify-between gap-2 px-3 py-2 bg-[#F8FAFC] border-b border-slate-200 shrink-0">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleExportClimSmartOP}
+            className="ws-btn px-2.5 py-1 rounded text-[12px] font-semibold text-[#1B5E20] hover:bg-emerald-50 flex items-center gap-1.5 transition-colors"
+            title="Export active parameters as a .climsmartOP configuration file"
+          >
+            <SegoeIcon name="Download" className="text-[13px]" />
+            Export .climsmartOP
+          </button>
+          <button
+            type="button"
+            onClick={() => climsmartInputRef.current?.click()}
+            className="ws-btn px-2.5 py-1 rounded text-[12px] font-semibold text-[#E05A11] hover:bg-orange-50 flex items-center gap-1.5 transition-colors"
+            title="Import a saved .climsmartOP configuration file"
+          >
+            <SegoeIcon name="Upload" className="text-[13px]" />
+            Import .climsmartOP
+          </button>
+          <input
+            ref={climsmartInputRef}
+            type="file"
+            accept=".climsmartOP,.climsmartop,.json"
+            onChange={handleImportClimSmartOP}
+            className="hidden"
+          />
+        </div>
+        {ioNotice && (
+          <span className="text-[11px] font-semibold text-[#1B5E20] bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+            {ioNotice}
+          </span>
+        )}
+      </div>
         <div className="flex items-center justify-between gap-1.5">
           <div className="min-w-0 flex items-center gap-1">
             <button
