@@ -466,6 +466,59 @@ function apply_climate_scenario(base_df::DataFrame, rain_mult::Float64, temp_del
     return df
 end
 
+function lookup_block_density(block::Union{Dict,Nothing}, row_date::String)
+    d_default = 136.0
+    block === nothing && return d_default
+    d0 = Float64(get(block, "density_palms_ha", d_default))
+    sched = get(block, "population_schedule", nothing)
+    if sched isa AbstractVector && !isempty(sched) && length(row_date) >= 4
+        yr = tryparse(Int, first(row_date, 4))
+        if yr !== nothing
+            chosen = d0
+            best_yr = typemin(Int)
+            for s in sched
+                sy = tryparse(Int, string(get(s, "year", "")))
+                if sy !== nothing && sy <= yr && sy >= best_yr
+                    best_yr = sy
+                    chosen = Float64(get(s, "density", chosen))
+                end
+            end
+            return chosen
+        end
+    end
+    return d0
+end
+
+function attach_yield_per_ha!(results::Dict{String,Any}, block_id_str::String; dry_matter_frac::Float64=0.48)
+    plant_rows = get(results, "Plant", nothing)
+    (plant_rows === nothing || isempty(plant_rows)) && return results
+    haskey(plant_rows[1], "biomass_bunch_harvested") || return results
+
+    block = nothing
+    try
+        db = load_db()
+        for b in get(db, "blocks", Any[])
+            if string(get(b, "id", "")) == block_id_str
+                block = b
+                break
+            end
+        end
+    catch
+    end
+
+    for r in plant_rows
+        raw_val = get(r, "biomass_bunch_harvested", nothing)
+        if raw_val isa Number && isfinite(raw_val)
+            dens = lookup_block_density(block, string(get(r, "date", "")))
+            y_kg_ha = Float64(raw_val) * dens
+            r["yield_kg_ha"] = round(y_kg_ha, digits=2)
+            r["yield_t_ha"] = round(y_kg_ha / 1000.0, digits=4)
+            r["yield_ffb_t_ha"] = round((y_kg_ha / dry_matter_frac) / 1000.0, digits=4)
+        end
+    end
+    return results
+end
+
 function compute_kpis(results::Dict{String,Any})
     kpis = Dict{String,Any}()
     for (scale, rows) in results
@@ -1081,6 +1134,7 @@ end
         end
 
         results = run_xpalm_core(params, meteo_df, vars_dict)
+        attach_yield_per_ha!(results, block_id_str)
         kpis = compute_kpis(results)
         elapsed_sec = round(time() - t0, digits=3)
         weather_summary = Dict(
