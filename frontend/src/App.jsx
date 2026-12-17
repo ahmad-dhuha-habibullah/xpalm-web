@@ -411,7 +411,12 @@ export default function App() {
           parameters: overrideParams || parameters,
           variables: selectedVars,
           kpis,
-          results
+          weather_summary: {
+            rows: Array.isArray(weather) ? weather.length : 0,
+            start_date: Array.isArray(weather) && weather[0]?.date ? weather[0].date : '',
+            end_date: Array.isArray(weather) && weather.length > 0 ? weather[weather.length - 1]?.date || '' : ''
+          },
+          results: results?.AnnualOutput ? { AnnualOutput: results.AnnualOutput } : {}
         })
       });
       const data = await res.json();
