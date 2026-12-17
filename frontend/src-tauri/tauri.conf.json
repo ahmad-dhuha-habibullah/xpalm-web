@@ -25,9 +25,6 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "externalBin": [
-      "binaries/xpalm-server"
-    ],
     "fileAssociations": [
       {
         "ext": [
@@ -45,6 +42,9 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
+    ],
+    "resources": [
+      "binaries/xpalm-server-bundle/**/*"
     ]
   }
 }

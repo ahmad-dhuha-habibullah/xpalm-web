@@ -10,15 +10,25 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
-            let sidecar_cmd = app
+            let res_dir = app
+                .path()
+                .resource_dir()
+                .expect("failed to resolve resource_dir");
+            let bin_name = if cfg!(target_os = "windows") {
+                "xpalm-server.exe"
+            } else {
+                "xpalm-server"
+            };
+            let bin_dir = res_dir.join("binaries").join("xpalm-server-bundle").join("bin");
+            let exe_path = bin_dir.join(bin_name);
+            let (_rx, child) = app
                 .shell()
-                .sidecar("xpalm-server")
-                .expect("failed to find xpalm-server sidecar");
-            let (_rx, child) = sidecar_cmd
+                .command(exe_path)
+                .current_dir(bin_dir)
                 .env("XPALM_HOST", "127.0.0.1")
                 .env("XPALM_PORT", "8088")
                 .spawn()
-                .expect("failed to spawn xpalm-server sidecar");
+                .expect("failed to spawn xpalm-server bundle");
             app.manage(SidecarState(Mutex::new(Some(child))));
             Ok(())
         })

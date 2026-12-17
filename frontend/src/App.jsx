@@ -1,3 +1,4 @@
+import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import { SegoeIcon } from './components/SegoeIcon';
 import { BrandLogo } from './components/BrandLogo';
@@ -299,7 +300,16 @@ export default function App() {
     saveSharedSnapshot('activeBlock', activeBlock);
     saveSharedSnapshot('selectedVars', selectedVars);
     saveSharedSnapshot('observedByBlock', observedByBlock);
-    window.open(`/?panel=${panelName}`, '_blank');
+    if (window.__TAURI_INTERNALS__) {
+      new WebviewWindow(`undock-${panelName}-${Date.now()}`, {
+        url: `/?panel=${panelName}`,
+        title: `ClimSmart XPalm Studio — ${panelName}`,
+        width: 1200,
+        height: 800,
+      });
+    } else {
+      window.open(`/?panel=${panelName}`, '_blank', 'popup=yes,width=1200,height=800');
+    }
   };
 
   const handleFetchOpenMeteo = async (config) => {
