@@ -27,10 +27,12 @@ jobs:
             echo "::error::Missing frontend/src-tauri/tauri.conf.json."
             exit 1
           fi
-          if [ ! -f "frontend/src-tauri/icons/icon.png" ]; then
-            echo "::error::Missing frontend/src-tauri/icons/icon.png."
-            exit 1
-          fi
+          for f in icon.png icon.ico icon.icns; do
+            if [ ! -f "frontend/src-tauri/icons/$f" ]; then
+              echo "::error::Missing frontend/src-tauri/icons/$f."
+              exit 1
+            fi
+          done
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
