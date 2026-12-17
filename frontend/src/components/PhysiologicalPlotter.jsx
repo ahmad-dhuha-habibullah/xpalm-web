@@ -106,7 +106,13 @@ export function PhysiologicalPlotter({
   const [showSecondary, setShowSecondary] = useState(true);
   const [showMeanRef, setShowMeanRef] = useState(true);
 
-  const scales = useMemo(() => Object.keys(availableVars).sort(), [availableVars]);
+  const scales = useMemo(() => {
+    const s = new Set(Object.keys(availableVars || {}));
+    for (const k of Object.keys(results || {})) {
+      if (Array.isArray(results[k]) && results[k].length > 0) s.add(k);
+    }
+    return Array.from(s).sort();
+  }, [availableVars, results]);
 
   const recordedVarsByScale = useMemo(() => {
     const out = {};
@@ -169,6 +175,14 @@ export function PhysiologicalPlotter({
       observed: obsMap[d] !== undefined ? Number(obsMap[d].toFixed(4)) : null
     }));
   }, [results, compareResults, primaryScale, primaryVar, secondaryScale, secondaryVar, showSecondary, observedRows]);
+
+  const isAdditiveVar = useMemo(() => {
+    const lc = String(primaryVar || '').toLowerCase();
+    return (
+      !lc.includes('_cum') &&
+      (lc.includes('yield') || lc.includes('harvest') || lc.includes('annualyield') || lc.startsWith('n_bunches'))
+    );
+  }, [primaryVar]);
 
   const monthlyData = useMemo(() => {
     const buckets = {};
@@ -500,7 +514,7 @@ export function PhysiologicalPlotter({
             Run a simulation or select a variable included in your simulation outputs to plot.
           </div>
         ) : mode === 'timeseries' ? (
-          <ResponsiveContainer width="100%" height={420}>
+          <ResponsiveContainer width="100%" height="100%" minHeight={420}>
             <ComposedChart data={seriesData} margin={{ top: 10, right: 24, left: 4, bottom: 10 }}>
               <defs>
                 <linearGradient id="forestGrad" x1="0" y1="0" x2="0" y2="1">
@@ -589,7 +603,7 @@ export function PhysiologicalPlotter({
             </ComposedChart>
           </ResponsiveContainer>
         ) : mode === 'monthly' ? (
-          <ResponsiveContainer width="100%" height={400}>
+          <ResponsiveContainer width="100%" height="100%" minHeight={420}>
             <BarChart data={monthlyData} margin={{ top: 10, right: 20, left: 4, bottom: 10 }}>
               <defs>
                 <linearGradient id="barForest" x1="0" y1="0" x2="0" y2="1">
@@ -602,7 +616,12 @@ export function PhysiologicalPlotter({
               <YAxis tick={{ fontSize: 12 }} />
               <Tooltip contentStyle={{ fontSize: 12, borderRadius: 4 }} />
               <Legend wrapperStyle={{ fontSize: 12 }} />
-              <Bar dataKey="mean" name={`Monthly Mean (${primaryScale}.${primaryVar})`} fill="url(#barForest)" radius={[3, 3, 0, 0]} />
+              <Bar
+                dataKey={isAdditiveVar ? 'sum' : 'mean'}
+                name={`${isAdditiveVar ? 'Monthly Sum' : 'Monthly Mean'} (${primaryScale}.${primaryVar})`}
+                fill="url(#barForest)"
+                radius={[3, 3, 0, 0]}
+              />
             </BarChart>
           </ResponsiveContainer>
         ) : mode === 'scatter' ? (
@@ -616,7 +635,7 @@ export function PhysiologicalPlotter({
                 </span>
               </div>
             )}
-            <ResponsiveContainer width="100%" height={360}>
+            <ResponsiveContainer width="100%" height="100%" minHeight={380}>
               <ScatterChart margin={{ top: 10, right: 20, left: 10, bottom: 10 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8e0" />
                 <XAxis type="number" dataKey="x" name={`${secondaryScale}.${secondaryVar}`} tick={{ fontSize: 12 }} />
