@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@tanstack/react-table": "^8.20.5",
+    "@tauri-apps/api": "^2.13.0",
     "@tmcw/togeojson": "^5.8.1",
     "@turf/area": "^7.1.0",
     "@turf/centroid": "^7.1.0",
