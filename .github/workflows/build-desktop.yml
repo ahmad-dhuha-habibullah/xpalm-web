@@ -1,0 +1,106 @@
+name: Build Desktop App (Windows & macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0-demo"
+
+permissions:
+  contents: write
+
+jobs:
+  build-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            sidecar_src: build/xpalm-server/bin/xpalm-server.exe
+            sidecar_dst: frontend/src-tauri/binaries/xpalm-server-x86_64-pc-windows-msvc.exe
+            julia_arch: x64
+          - platform: macos-latest
+            rust_target: aarch64-apple-darwin
+            sidecar_src: build/xpalm-server/bin/xpalm-server
+            sidecar_dst: frontend/src-tauri/binaries/xpalm-server-aarch64-apple-darwin
+            julia_arch: default
+          - platform: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            sidecar_src: build/xpalm-server/bin/xpalm-server
+            sidecar_dst: frontend/src-tauri/binaries/xpalm-server-x86_64-apple-darwin
+            julia_arch: x64
+
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Setup Julia 1.13
+        uses: julia-actions/setup-julia@v3
+        with:
+          version: "1.13"
+          arch: ${{ matrix.julia_arch }}
+
+      - name: Validate required Tauri config exists
+        shell: bash
+        run: |
+          if [ ! -f "frontend/src-tauri/tauri.conf.json" ]; then
+            echo "::error::Missing frontend/src-tauri/tauri.conf.json. Run 'npx tauri init' inside frontend/ and commit src-tauri/ first."
+            exit 1
+          fi
+
+      - name: Instantiate Julia dependencies
+        shell: bash
+        run: julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
+
+      - name: Build Julia server bundle (PackageCompiler)
+        shell: bash
+        run: julia --project=. build_app.jl
+
+      - name: Stage Julia sidecar for Tauri
+        shell: bash
+        run: |
+          mkdir -p frontend/src-tauri/binaries
+          cp "${{ matrix.sidecar_src }}" "${{ matrix.sidecar_dst }}"
+          if [[ "${{ matrix.platform }}" != windows-* ]]; then
+            chmod +x "${{ matrix.sidecar_dst }}"
+          fi
+          rm -rf frontend/src-tauri/binaries/xpalm-server-bundle
+          cp -r build/xpalm-server frontend/src-tauri/binaries/xpalm-server-bundle
+
+      - name: Install frontend dependencies & build UI
+        working-directory: frontend
+        shell: bash
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Tauri v2 desktop bundle & upload to Release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: ./frontend
+          tagName: ${{ inputs.release_tag }}
+          releaseName: "ClimSmart XPalm Studio ${{ inputs.release_tag }}"
+          releaseBody: "Unsigned desktop builds for Windows and macOS testing."
+          releaseDraft: true
+          prerelease: true
+          args: --target ${{ matrix.rust_target }}
