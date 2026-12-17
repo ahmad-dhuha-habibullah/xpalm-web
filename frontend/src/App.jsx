@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import { SegoeIcon } from './components/SegoeIcon';
 import { BrandLogo } from './components/BrandLogo';
+import OpenMeteoModal from './components/OpenMeteoModal';
 import { SplashOverlay } from './components/SplashOverlay';
 import { ErrorToastDrawer } from './components/ErrorToastDrawer';
 import { SkeletonCard } from './components/Skeleton';
@@ -79,6 +80,7 @@ export default function App() {
   const [fetchingWeather, setFetchingWeather] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [mapModalOpen, setMapModalOpen] = useState(false);
+  const [openMeteoModalOpen, setOpenMeteoModalOpen] = useState(false);
   const [errorToast, setErrorToast] = useState(null);
   const [focusParamPath, setFocusParamPath] = useState(null);
   const [highlightCell, setHighlightCell] = useState(null);
@@ -300,26 +302,38 @@ export default function App() {
     window.open(`/?panel=${panelName}`, '_blank');
   };
 
-  const handleFetchOpenMeteo = async () => {
-    if (!activeBlock) return;
+  const handleFetchOpenMeteo = async (config) => {
+    if (!config) {
+      setOpenMeteoModalOpen(true);
+      return;
+    }
     setFetchingWeather(true);
     try {
       const res = await fetch('/api/weather/fetch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          latitude: activeBlock.latitude,
-          longitude: activeBlock.longitude,
-          start_date: activeBlock.sim_start,
-          end_date: activeBlock.sim_end
-        })
+        body: JSON.stringify(config)
       });
       const data = await res.json();
       if (!res.ok || data.status === 'error') {
         setErrorToast(parseApiError(data));
         return;
       }
-      handleWeatherChange(data.weather || []);
+      const incoming = data.weather || [];
+      if (config.mode === 'merge' && Array.isArray(weather) && weather.length > 0) {
+        const byDate = new Map(weather.map((r) => [String(r.date).slice(0, 10), r]));
+        for (const row of incoming) {
+          byDate.set(String(row.date).slice(0, 10), row);
+        }
+        const merged = Array.from(byDate.values()).sort((a, b) =>
+          String(a.date).localeCompare(String(b.date))
+        );
+        handleWeatherChange(merged);
+      } else {
+        handleWeatherChange(incoming);
+      }
+      setOpenMeteoModalOpen(false);
+      notifyStatus(`Fetched ${incoming.length} daily records (${data.source || 'Open-Meteo'})`);
     } catch (err) {
       setErrorToast(parseApiError(err));
     } finally {
@@ -572,15 +586,27 @@ export default function App() {
   return (
     <div className="h-screen flex flex-col bg-[#f3f5f3] overflow-hidden">
       <SplashOverlay stages={stages} visible={splashVisible} />
+      <OpenMeteoModal
+        isOpen={openMeteoModalOpen}
+        onClose={() => setOpenMeteoModalOpen(false)}
+        activeBlock={activeBlock}
+        onFetchSubmit={handleFetchOpenMeteo}
+        isFetching={fetchingWeather}
+      />
 
       {/* Top Application Title Bar */}
       <div className="h-[3px] bg-gradient-to-r from-[#1B5E20] via-[#2d7a22] to-[#ea580c] shrink-0" />
       <header className="bg-white text-slate-800 px-4 py-2 flex items-center justify-between border-b border-slate-200 shadow-sm shrink-0">
-        <div className="flex items-center gap-3">
-          <BrandLogo size={38} />
-          <div className="font-bold text-base tracking-tight leading-tight flex items-center gap-1.5">
-            <span className="text-[#1B5E20]">ClimSmart</span>
-            <span className="text-[#ea580c]">XPalm Studio</span>
+        <div className="flex items-center gap-3.5">
+          <BrandLogo size={48} />
+          <div className="leading-none">
+            <div className="font-extrabold text-2xl tracking-tight flex items-center gap-2">
+              <span className="text-[#1B5E20]">ClimSmart</span>
+              <span className="text-[#ea580c]">XPalm Studio</span>
+            </div>
+            <div className="text-[11px] font-medium text-slate-500 mt-1">
+              Oil Palm Functional-Structural Modeling & Calibration Workstation
+            </div>
           </div>
         </div>
 
@@ -678,7 +704,7 @@ export default function App() {
           </button>
 
           <button
-            onClick={handleFetchOpenMeteo}
+            onClick={() => setOpenMeteoModalOpen(true)}
             disabled={fetchingWeather}
             className="ws-btn px-3 py-1.5 font-semibold flex items-center gap-2 text-slate-700"
           >
@@ -699,7 +725,7 @@ export default function App() {
       </div>
 
       {/* Main Split Workspace */}
-      <div className={`flex-1 flex overflow-hidden p-3 ${isResizingSidebar ? 'select-none' : ''}`}>
+      <div className={`flex-1 flex overflow-hidden p-3 ${isResizingSidebar ? '' : ''}`}>
         {/* Left Sidebar: Parameter Designer (Resizable) */}
         {!sidebarCollapsed && (
           <>

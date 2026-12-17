@@ -438,7 +438,7 @@ export function ValidationCalibrationStudio({
             .filter((o) => !paramSpecs.some((s) => s.path === o.path))
             .map((o) => (
               <option key={o.path} value={o.path}>
-                {o.meta.label} — {o.path} ({o.value})
+                {o.meta.label} - {o.path} ({o.value})
               </option>
             ))}
         </select>
@@ -592,7 +592,7 @@ export function ValidationCalibrationStudio({
                 </span>
                 <span className="text-slate-300">|</span>
                 <span className="font-mono text-[12px] text-slate-600">
-                  Window: {calibReadiness.simStart || '—'} → {calibReadiness.simEnd || '—'}
+                  Window: {calibReadiness.simStart || '-'} → {calibReadiness.simEnd || '-'}
                 </span>
                 <span className="text-slate-300">|</span>
                 {calibReadiness.targetCounts.map((tc) => (

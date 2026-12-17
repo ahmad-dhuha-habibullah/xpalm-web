@@ -567,20 +567,47 @@ function compute_skill_metrics(obs_vec::Vector{Float64}, pred_vec::Vector{Float6
     )
 end
 
-function fetch_open_meteo(lat::Float64, lon::Float64, start_date::String, end_date::String)
+function fetch_open_meteo(
+    lat::Float64,
+    lon::Float64,
+    start_date::String,
+    end_date::String;
+    api_key::String="",
+    model::String="best_match",
+    timezone::String="auto",
+    elevation::Union{Nothing,Float64}=nothing,
+    normalize_rh::Bool=true
+)
     today_d = Dates.today()
     d1 = Date(first(start_date, 10))
     d2 = Date(first(end_date, 10))
     d1 > d2 && error("Start date ($d1) must be on or before end date ($d2).")
 
     is_forecast = d2 > (today_d - Dates.Day(5))
-    base_url = is_forecast ? "https://api.open-meteo.com/v1/forecast" : "https://archive-api.open-meteo.com/v1/archive"
+    has_key = !isempty(strip(api_key))
+    base_url = if is_forecast
+        has_key ? "https://customer-api.open-meteo.com/v1/forecast" : "https://api.open-meteo.com/v1/forecast"
+    else
+        has_key ? "https://customer-archive-api.open-meteo.com/v1/archive" : "https://archive-api.open-meteo.com/v1/archive"
+    end
     daily_vars = "temperature_2m_max,temperature_2m_min,temperature_2m_mean,relative_humidity_2m_max,relative_humidity_2m_min,relative_humidity_2m_mean,precipitation_sum,wind_speed_10m_max,shortwave_radiation_sum"
 
+    tz_q = HTTP.escapeuri(isempty(strip(timezone)) ? "auto" : strip(timezone))
+    extra_q = ""
+    if !isempty(strip(model)) && strip(model) != "best_match"
+        extra_q *= "&models=$(HTTP.escapeuri(strip(model)))"
+    end
+    if elevation !== nothing
+        extra_q *= "&elevation=$(elevation)"
+    end
+    if has_key
+        extra_q *= "&apikey=$(HTTP.escapeuri(strip(api_key)))"
+    end
+
     url = if is_forecast
-        "$(base_url)?latitude=$(lat)&longitude=$(lon)&daily=$(daily_vars)&timezone=auto&forecast_days=16"
+        "$(base_url)?latitude=$(lat)&longitude=$(lon)&daily=$(daily_vars)&timezone=$(tz_q)&forecast_days=16$(extra_q)"
     else
-        "$(base_url)?latitude=$(lat)&longitude=$(lon)&start_date=$(d1)&end_date=$(d2)&daily=$(daily_vars)&timezone=auto"
+        "$(base_url)?latitude=$(lat)&longitude=$(lon)&start_date=$(d1)&end_date=$(d2)&daily=$(daily_vars)&timezone=$(tz_q)$(extra_q)"
     end
 
     resp = HTTP.get(url; readtimeout=30)
@@ -605,10 +632,11 @@ function fetch_open_meteo(lat::Float64, lon::Float64, start_date::String, end_da
     tmax = get_vec(:temperature_2m_max, 32.0)
     tmin = get_vec(:temperature_2m_min, 23.0)
     tmean = get_vec(:temperature_2m_mean, 27.5)
-    # Normalize Open-Meteo RH (%) -> fractional [0.0, 1.0] for XPalm
-    rhmax = clamp.(get_vec(:relative_humidity_2m_max, 92.0) ./ 100.0, 0.0, 1.0)
-    rhmin = clamp.(get_vec(:relative_humidity_2m_min, 65.0) ./ 100.0, 0.0, 1.0)
-    rhmean = clamp.(get_vec(:relative_humidity_2m_mean, 80.0) ./ 100.0, 0.0, 1.0)
+    rh_scale = normalize_rh ? 100.0 : 1.0
+    rh_upper = normalize_rh ? 1.0 : 100.0
+    rhmax = clamp.(get_vec(:relative_humidity_2m_max, 92.0) ./ rh_scale, 0.0, rh_upper)
+    rhmin = clamp.(get_vec(:relative_humidity_2m_min, 65.0) ./ rh_scale, 0.0, rh_upper)
+    rhmean = clamp.(get_vec(:relative_humidity_2m_mean, 80.0) ./ rh_scale, 0.0, rh_upper)
     precip = get_vec(:precipitation_sum, 0.0)
     wind = get_vec(:wind_speed_10m_max, 2.0) ./ 3.6
     rad = get_vec(:shortwave_radiation_sum, 18.0)
@@ -943,13 +971,23 @@ end
 
 @post "/api/weather/fetch" function(req::HTTP.Request)
     try
-        payload = JSON3.read(read_body(req))
-        lat = Float64(payload.latitude)
-        lon = Float64(payload.longitude)
-        s_date = string(payload.start_date)
-        e_date = string(payload.end_date)
-        rows, source_label = fetch_open_meteo(lat, lon, s_date, e_date)
-        return Dict("status" => "ok", "weather" => rows, "source" => source_label, "count" => length(rows))
+        payload = JSON3.read(read_body(req), Dict{String,Any})
+        lat = Float64(payload["latitude"])
+        lon = Float64(payload["longitude"])
+        s_date = string(payload["start_date"])
+        e_date = string(payload["end_date"])
+        api_key = string(get(payload, "api_key", ""))
+        model = string(get(payload, "model", "best_match"))
+        timezone = string(get(payload, "timezone", "auto"))
+        elev_raw = get(payload, "elevation", nothing)
+        elev = (elev_raw === nothing || elev_raw == "") ? nothing : Float64(elev_raw)
+        norm_rh = Bool(get(payload, "normalize_rh", true))
+        rows, source_label = fetch_open_meteo(
+            lat, lon, s_date, e_date;
+            api_key=api_key, model=model, timezone=timezone, elevation=elev, normalize_rh=norm_rh
+        )
+        tier_tag = isempty(strip(api_key)) ? "Free Tier" : "Commercial API"
+        return Dict("status" => "ok", "weather" => rows, "source" => "$(source_label) ($(model), $(tier_tag))", "count" => length(rows))
     catch err
         return error_response(err; default_tab="weather")
     end

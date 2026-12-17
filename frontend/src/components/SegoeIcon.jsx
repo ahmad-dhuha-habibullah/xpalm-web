@@ -81,7 +81,7 @@ export function SegoeIcon({ name, className = '', filled = false, title }) {
     <span
       aria-hidden="true"
       title={title}
-      className={`font-icon inline-flex items-center justify-center leading-none select-none shrink-0 text-[1em] ${className}`}
+      className={`font-icon inline-flex items-center justify-center leading-none  shrink-0 text-[1em] ${className}`}
     >
       {glyph}
     </span>
