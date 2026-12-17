@@ -510,7 +510,7 @@ function attach_yield_per_ha!(results::Dict{String,Any}, block_id_str::String; d
         raw_val = get(r, "biomass_bunch_harvested", nothing)
         if raw_val isa Number && isfinite(raw_val)
             dens = lookup_block_density(block, string(get(r, "date", "")))
-            y_kg_ha = Float64(raw_val) * dens
+            y_kg_ha = (Float64(raw_val) / 1000.0) * dens  # biomass_bunch_harvested is in g/palm
             r["yield_kg_ha"] = round(y_kg_ha, digits=2)
             r["yield_t_ha"] = round(y_kg_ha / 1000.0, digits=4)
             r["yield_ffb_t_ha"] = round((y_kg_ha / dry_matter_frac) / 1000.0, digits=4)
