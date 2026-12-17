@@ -506,16 +506,56 @@ function attach_yield_per_ha!(results::Dict{String,Any}, block_id_str::String; d
     catch
     end
 
+    by_year_kg = Dict{Int,Float64}()
+    by_year_dry_t = Dict{Int,Float64}()
+    by_year_ffb_t = Dict{Int,Float64}()
+    by_year_events = Dict{Int,Int}()
+    by_year_dens = Dict{Int,Float64}()
+
     for r in plant_rows
         raw_val = get(r, "biomass_bunch_harvested", nothing)
         if raw_val isa Number && isfinite(raw_val)
-            dens = lookup_block_density(block, string(get(r, "date", "")))
+            dstr = string(get(r, "date", ""))
+            dens = lookup_block_density(block, dstr)
             y_kg_ha = (Float64(raw_val) / 1000.0) * dens  # biomass_bunch_harvested is in g/palm
+            y_dry_t = y_kg_ha / 1000.0
+            y_ffb_t = y_dry_t / dry_matter_frac
             r["yield_kg_ha"] = round(y_kg_ha, digits=2)
-            r["yield_t_ha"] = round(y_kg_ha / 1000.0, digits=4)
-            r["yield_ffb_t_ha"] = round((y_kg_ha / dry_matter_frac) / 1000.0, digits=4)
+            r["yield_t_ha"] = round(y_dry_t, digits=4)
+            r["yield_ffb_t_ha"] = round(y_ffb_t, digits=4)
+
+            if length(dstr) >= 4
+                yr = tryparse(Int, first(dstr, 4))
+                if yr !== nothing
+                    by_year_kg[yr] = get(by_year_kg, yr, 0.0) + y_kg_ha
+                    by_year_dry_t[yr] = get(by_year_dry_t, yr, 0.0) + y_dry_t
+                    by_year_ffb_t[yr] = get(by_year_ffb_t, yr, 0.0) + y_ffb_t
+                    by_year_dens[yr] = dens
+                    if raw_val > 0
+                        by_year_events[yr] = get(by_year_events, yr, 0) + 1
+                    end
+                end
+            end
         end
     end
+
+    if !isempty(by_year_ffb_t)
+        annual_rows = Vector{Dict{String,Any}}()
+        for yr in sort(collect(keys(by_year_ffb_t)))
+            push!(annual_rows, Dict{String,Any}(
+                "timestep" => yr,
+                "date" => "$(yr)-12-31",
+                "year" => yr,
+                "density_palms_ha" => round(get(by_year_dens, yr, 136.0), digits=1),
+                "harvest_days" => get(by_year_events, yr, 0),
+                "AnnualYield_kg_ha" => round(by_year_kg[yr], digits=2),
+                "AnnualYield_dry_t_ha" => round(by_year_dry_t[yr], digits=3),
+                "AnnualYield_FFB_t_ha" => round(by_year_ffb_t[yr], digits=3)
+            ))
+        end
+        results["AnnualOutput"] = annual_rows
+    end
+
     return results
 end
 
