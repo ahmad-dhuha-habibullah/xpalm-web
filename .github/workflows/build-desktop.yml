@@ -24,6 +24,8 @@ jobs:
   frontend-preflight:
     name: Frontend & Config Preflight
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
     timeout-minutes: 5
     steps:
       - name: Checkout repository
@@ -57,26 +59,27 @@ jobs:
           npm ci
           npm run build
 
+      - name: Select build matrix
+        id: set-matrix
+        shell: bash
+        run: |
+          TARGET="${{ inputs.target }}"
+          WIN='{"platform":"windows-latest","rust_target":"x86_64-pc-windows-msvc","sidecar_src":"build/xpalm-server/bin/xpalm-server.exe","sidecar_dst":"frontend/src-tauri/binaries/xpalm-server-x86_64-pc-windows-msvc.exe","julia_arch":"x64"}'
+          MAC='{"platform":"macos-latest","rust_target":"aarch64-apple-darwin","sidecar_src":"build/xpalm-server/bin/xpalm-server","sidecar_dst":"frontend/src-tauri/binaries/xpalm-server-aarch64-apple-darwin","julia_arch":"default"}'
+          if [ "$TARGET" = "windows" ]; then
+            echo "matrix=[$WIN]" >> "$GITHUB_OUTPUT"
+          elif [ "$TARGET" = "macos" ]; then
+            echo "matrix=[$MAC]" >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix=[$WIN,$MAC]" >> "$GITHUB_OUTPUT"
+          fi
+
   build-tauri:
     needs: frontend-preflight
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows-latest
-            rust_target: x86_64-pc-windows-msvc
-            sidecar_src: build/xpalm-server/bin/xpalm-server.exe
-            sidecar_dst: frontend/src-tauri/binaries/xpalm-server-x86_64-pc-windows-msvc.exe
-            julia_arch: x64
-          - platform: macos-latest
-            rust_target: aarch64-apple-darwin
-            sidecar_src: build/xpalm-server/bin/xpalm-server
-            sidecar_dst: frontend/src-tauri/binaries/xpalm-server-aarch64-apple-darwin
-            julia_arch: default
-    if: |
-      inputs.target == 'both' ||
-      (inputs.target == 'windows' && matrix.platform == 'windows-latest') ||
-      (inputs.target == 'macos' && matrix.platform == 'macos-latest')
+        include: ${{ fromJSON(needs.frontend-preflight.outputs.matrix) }}
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 90
 
