@@ -2106,7 +2106,26 @@ end
     end
 end
 
-port = length(ARGS) >= 1 ? parse(Int, ARGS[1]) : 8088
-println("ClimSmart XPalm Studio listening on port ", port)
+function cors_middleware(handler)
+    return function (req::HTTP.Request)
+        headers = [
+            "Access-Control-Allow-Origin" => "*",
+            "Access-Control-Allow-Methods" => "GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers" => "Content-Type, Authorization",
+        ]
+        if req.method == "OPTIONS"
+            return HTTP.Response(200, headers, "")
+        end
+        resp = handler(req)
+        for (k, v) in headers
+            HTTP.setheader(resp, k => v)
+        end
+        return resp
+    end
+end
+
+host = get(ENV, "XPALM_HOST", "100.118.172.58")
+port = length(ARGS) >= 1 ? parse(Int, ARGS[1]) : parse(Int, get(ENV, "XPALM_PORT", "8088"))
+println("ClimSmart XPalm Studio listening on ", host, ":", port)
 flush(stdout)
-serve(host="100.118.172.58", port=port, docs=true)
+serve(host=host, port=port, docs=true, middleware=[cors_middleware])
