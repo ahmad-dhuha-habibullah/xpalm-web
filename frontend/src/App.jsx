@@ -543,6 +543,9 @@ export default function App() {
               results={results}
               kpis={kpis}
               availableVars={availableVars}
+              selectedVars={selectedVars}
+              onChangeSelectedVars={setSelectedVars}
+              defaultSelectedVars={DEFAULT_SELECTED_VARS}
               observedRows={observedByBlock[activeBlock?.id] || []}
               isUndocked
             />
@@ -813,6 +816,9 @@ export default function App() {
                 compareResults={compareResults}
                 kpis={kpis}
                 availableVars={availableVars}
+                selectedVars={selectedVars}
+                onChangeSelectedVars={setSelectedVars}
+                defaultSelectedVars={DEFAULT_SELECTED_VARS}
                 observedRows={observedByBlock[activeBlock?.id] || []}
                 loading={loadingInit}
                 onUndock={() => handleUndock('plotter')}

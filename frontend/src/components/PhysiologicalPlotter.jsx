@@ -64,11 +64,38 @@ export function PhysiologicalPlotter({
   compareResults = null,
   kpis = {},
   availableVars = {},
+  selectedVars = {},
+  onChangeSelectedVars,
+  defaultSelectedVars = {},
   observedRows = [],
   loading = false,
   isUndocked = false,
   onUndock
 }) {
+  const [showVarPicker, setShowVarPicker] = useState(false);
+  const [varSearch, setVarSearch] = useState('');
+
+  const totalSelectedVars = useMemo(
+    () => Object.values(selectedVars || {}).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0),
+    [selectedVars]
+  );
+
+  const toggleOutputVar = (scale, varName) => {
+    if (!onChangeSelectedVars) return;
+    const current = Array.isArray(selectedVars?.[scale]) ? selectedVars[scale] : [];
+    const exists = current.includes(varName);
+    const nextList = exists ? current.filter((v) => v !== varName) : [...current, varName];
+    onChangeSelectedVars({
+      ...(selectedVars || {}),
+      [scale]: nextList
+    });
+  };
+
+  const resetOutputVars = () => {
+    if (!onChangeSelectedVars) return;
+    onChangeSelectedVars(defaultSelectedVars || {});
+  };
+
   const [mode, setMode] = useState('timeseries'); // 'timeseries' | 'monthly' | 'scatter' | 'quad'
   const [primaryScale, setPrimaryScale] = useState('Scene');
   const [primaryVar, setPrimaryVar] = useState('lai');
@@ -173,6 +200,77 @@ export function PhysiologicalPlotter({
 
   return (
     <div className="flex flex-col h-full ws-panel overflow-hidden">
+      <div className="bg-[#F8FAFC] border-b border-slate-200 px-3 py-1.5 shrink-0">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowVarPicker((v) => !v)}
+              className="ws-btn px-2.5 py-1 rounded text-[12px] font-semibold text-[#1B5E20] hover:bg-emerald-50 flex items-center gap-1.5 transition-colors"
+            >
+              <SegoeIcon name="SlidersHorizontal" className="text-[13px]" />
+              Output Variables ({totalSelectedVars})
+            </button>
+            <span className="text-[11px] text-slate-500">
+              Select variables to record, then click Run Simulation.
+            </span>
+          </div>
+          {onChangeSelectedVars && (
+            <button
+              type="button"
+              onClick={resetOutputVars}
+              className="text-[11px] font-medium text-slate-600 hover:text-[#E05A11]"
+            >
+              Reset defaults
+            </button>
+          )}
+        </div>
+        {showVarPicker && (
+          <div className="mt-2 pt-2 border-t border-slate-200 space-y-2 max-h-56 overflow-y-auto">
+            <input
+              type="text"
+              value={varSearch}
+              onChange={(e) => setVarSearch(e.target.value)}
+              placeholder="Filter variable name..."
+              className="w-full max-w-xs px-2 py-1 text-[12px] border border-slate-300 rounded bg-white focus:outline-none focus:border-[#1B5E20]"
+            />
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+              {Object.keys(availableVars || {}).sort().map((scale) => {
+                const rawList = Array.isArray(availableVars[scale]) ? availableVars[scale] : [];
+                const q = varSearch.trim().toLowerCase();
+                const filtered = q ? rawList.filter((name) => String(name).toLowerCase().includes(q)) : rawList;
+                const activeSet = new Set(Array.isArray(selectedVars?.[scale]) ? selectedVars[scale] : []);
+                return (
+                  <div key={scale} className="bg-white border border-slate-200 rounded p-2">
+                    <div className="text-[11px] font-bold text-[#1B5E20] mb-1 uppercase tracking-wide">
+                      {scale} ({activeSet.size}/{rawList.length})
+                    </div>
+                    <div className="space-y-1 max-h-32 overflow-y-auto">
+                      {filtered.map((varName) => (
+                        <label
+                          key={varName}
+                          className="flex items-center gap-1.5 text-[11px] font-mono text-slate-700 cursor-pointer hover:text-[#1B5E20]"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={activeSet.has(varName)}
+                            onChange={() => toggleOutputVar(scale, varName)}
+                            className="accent-[#1B5E20]"
+                          />
+                          <span className="truncate">{varName}</span>
+                        </label>
+                      ))}
+                      {filtered.length === 0 && (
+                        <div className="text-[11px] text-slate-400 italic">No matches</div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
       {/* Header */}
       <div className="ws-panel-header px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2">
