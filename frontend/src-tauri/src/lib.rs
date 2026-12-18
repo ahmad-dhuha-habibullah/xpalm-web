@@ -27,6 +27,7 @@ pub fn run() {
                 .current_dir(bin_dir)
                 .env("XPALM_HOST", "127.0.0.1")
                 .env("XPALM_PORT", "8088")
+                .env("XPALM_APP_DIR", &res_dir)
                 .spawn()
                 .expect("failed to spawn xpalm-server bundle");
             app.manage(SidecarState(Mutex::new(Some(child))));
