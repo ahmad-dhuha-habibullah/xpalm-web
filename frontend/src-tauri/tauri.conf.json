@@ -44,10 +44,10 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "binaries/xpalm-server-bundle/**/*": "binaries/xpalm-server-bundle/",
+      "binaries/xpalm-server-bundle": "binaries/xpalm-server-bundle",
       "../../server.jl": "server.jl",
-      "../../data/**/*": "data/",
-      "../../public/**/*": "public/"
+      "../../data": "data",
+      "../../public": "public"
     }
   }
 }
